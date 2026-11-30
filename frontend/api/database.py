@@ -3,8 +3,8 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-DB_PATH = Path(__file__).parent / "searchpulse.db"
-
+import os
+DB_PATH = "/tmp/searchpulse.db" if os.environ.get("VERCEL") else "searchpulse.db"
 
 def init_db():
     with sqlite3.connect(DB_PATH) as conn:

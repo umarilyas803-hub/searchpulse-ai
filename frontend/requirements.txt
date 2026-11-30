@@ -1,10 +1,8 @@
 fastapi
-uvicorn
+pydantic
+httpx
+beautifulsoup4
 langgraph
 langchain-core
 langchain-groq
-langchain-google-genai
-beautifulsoup4
-httpx
-pydantic
 python-dotenv
