@@ -1,8 +1,0 @@
-fastapi
-pydantic
-httpx
-beautifulsoup4
-langgraph
-langchain-core
-langchain-groq
-python-dotenv
