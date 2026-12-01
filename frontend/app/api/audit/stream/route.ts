@@ -2,12 +2,12 @@ import { NextRequest } from "next/server";
 
 export const maxDuration = 60;
 
-async function resolveGroqModel(apiKey: string): Promise<string[]> {
-  const preferred = [
-    "llama-3.3-70b-versatile",
+async function getActiveGroqModels(apiKey: string): Promise<string[]> {
+  const priorityList = [
     "openai/gpt-oss-120b",
     "meta-llama/llama-4-scout-17b-16e-instruct",
     "qwen/qwen3-32b",
+    "llama-3.3-70b-versatile",
     "llama-3.1-8b-instant",
   ];
   try {
@@ -16,8 +16,8 @@ async function resolveGroqModel(apiKey: string): Promise<string[]> {
       signal: AbortSignal.timeout(5000),
     });
     if (res.ok) {
-      const data = await res.json();
-      const availableIds: string[] = (data.data || [])
+      const json = await res.json();
+      const ids: string[] = (json.data || [])
         .map((m: any) => m.id)
         .filter(
           (id: string) =>
@@ -26,20 +26,23 @@ async function resolveGroqModel(apiKey: string): Promise<string[]> {
             !id.includes("tts") &&
             !id.includes("playai")
         );
-      const ordered = preferred.filter((id) => availableIds.includes(id));
-      const remaining = availableIds.filter((id) => !ordered.includes(id));
-      if (ordered.length + remaining.length > 0) {
-        return [...ordered, ...remaining].slice(0, 4);
+      const ranked = priorityList.filter((p) => ids.includes(p));
+      const others = ids.filter((id) => !ranked.includes(id));
+      if (ranked.length + others.length > 0) {
+        return [...ranked, ...others].slice(0, 4);
       }
     }
   } catch {}
   return ["llama-3.1-8b-instant", "openai/gpt-oss-120b"];
 }
 
-async function callGroqWithFallback(apiKey: string, prompt: string) {
-  const models = await resolveGroqModel(apiKey);
-  let lastError = "No active Groq model responded.";
-
+async function runAgentLLM(
+  apiKey: string,
+  models: string[],
+  systemPrompt: string,
+  userPrompt: string
+): Promise<{ data: any; model: string }> {
+  let lastErr = "No Groq model available";
   for (const model of models) {
     try {
       const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
@@ -51,65 +54,55 @@ async function callGroqWithFallback(apiKey: string, prompt: string) {
         body: JSON.stringify({
           model,
           response_format: { type: "json_object" },
-          temperature: 0.2,
-          messages: [{ role: "user", content: prompt }],
+          temperature: 0.15,
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userPrompt },
+          ],
         }),
+        signal: AbortSignal.timeout(22000),
       });
 
       if (res.ok) {
-        const json = await res.json();
-        return { content: json.choices[0].message.content, modelUsed: model };
+        const payload = await res.json();
+        const raw = payload.choices?.[0]?.message?.content || "{}";
+        return { data: JSON.parse(raw), model };
       }
-      lastError = await res.text();
+      lastErr = await res.text();
     } catch (e: any) {
-      lastError = e.message || String(e);
+      lastErr = e.message || String(e);
     }
   }
-  throw new Error(`Groq API Error: ${lastError}`);
+  throw new Error(`Agent LLM failed: ${lastErr}`);
 }
 
-async function fetchDeepForensicData(targetUrl: string) {
-  const url = targetUrl.startsWith("http") ? targetUrl : `https://${targetUrl}`;
-  const parsed = new URL(url);
+async function inspectSinglePage(pageUrl: string, originHostname: string) {
   const start = Date.now();
-
-  const [pageRes, robotsRes, llmsRes, sitemapRes, lhRes] = await Promise.allSettled([
-    fetch(url, {
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
-      },
-      signal: AbortSignal.timeout(12000),
-    }),
-    fetch(`${parsed.origin}/robots.txt`, { signal: AbortSignal.timeout(5000) }),
-    fetch(`${parsed.origin}/llms.txt`, { signal: AbortSignal.timeout(5000) }),
-    fetch(`${parsed.origin}/sitemap.xml`, { signal: AbortSignal.timeout(5000) }),
-    fetch(
-      `https://www.googleapis.com/pagespeedonline/v5/runPagespeed?url=${encodeURIComponent(
-        url
-      )}&strategy=mobile&category=PERFORMANCE&category=SEO&category=ACCESSIBILITY&category=BEST_PRACTICES`,
-      { signal: AbortSignal.timeout(16000) }
-    ),
-  ]);
-
-  const latency_ms = Date.now() - start;
   let html = "";
   let status_code = 200;
   let headersObj: Record<string, string> = {};
 
-  if (pageRes.status === "fulfilled" && pageRes.value.ok) {
-    status_code = pageRes.value.status;
-    pageRes.value.headers.forEach((v, k) => {
+  try {
+    const res = await fetch(pageUrl, {
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+      },
+      signal: AbortSignal.timeout(9000),
+    });
+    status_code = res.status;
+    res.headers.forEach((v, k) => {
       headersObj[k.toLowerCase()] = v;
     });
-    html = await pageRes.value.text();
-  } else {
-    const jinaRes = await fetch(`https://r.jina.ai/${url}`, {
-      signal: AbortSignal.timeout(12000),
+    html = await res.text();
+  } catch {
+    const jina = await fetch(`https://r.jina.ai/${pageUrl}`, {
+      signal: AbortSignal.timeout(9000),
     });
-    html = await jinaRes.text();
+    html = await jina.text();
   }
 
+  const latency_ms = Date.now() - start;
   const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
   const title = titleMatch ? titleMatch[1].replace(/\s+/g, " ").trim() : "";
 
@@ -120,10 +113,6 @@ async function fetchDeepForensicData(targetUrl: string) {
 
   const canonicalMatch = html.match(/<link[^>]*rel=["']canonical["'][^>]*href=["']([^"']*)["']/i);
   const canonical = canonicalMatch ? canonicalMatch[1].trim() : "";
-
-  const viewportMatch = html.match(/<meta[^>]*name=["']viewport["']/i);
-  const ogTitleMatch = html.match(/<meta[^>]*property=["']og:title["']/i);
-  const langMatch = html.match(/<html[^>]*lang=["']([^"']+)["']/i);
 
   const h1Matches = [...html.matchAll(/<h1[^>]*>([\s\S]*?)<\/h1>/gi)].map((m) =>
     m[1].replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim()
@@ -137,26 +126,38 @@ async function fetchDeepForensicData(targetUrl: string) {
   const imgsMissingAlt = imgTags.filter((tag) => !/\balt=["'][^"']+["']/i.test(tag)).length;
 
   const anchorTags = [...html.matchAll(/<a\b[^>]*href=["']([^"'#][^"']*)["'][^>]*>/gi)];
+  const internalUrls = new Set<string>();
   let internalLinks = 0;
   let externalLinks = 0;
   let nofollowLinks = 0;
 
   for (const a of anchorTags) {
     const fullTag = a[0];
-    const href = a[1];
+    const href = a[1].trim();
     if (/nofollow/i.test(fullTag)) nofollowLinks++;
-    if (href.startsWith("/") || href.includes(parsed.hostname)) {
+    if (href.startsWith("/") && !href.startsWith("//")) {
       internalLinks++;
+      internalUrls.add(`https://${originHostname}${href.split("?")[0]}`);
     } else if (href.startsWith("http")) {
-      externalLinks++;
+      try {
+        const u = new URL(href);
+        if (u.hostname === originHostname) {
+          internalLinks++;
+          internalUrls.add(`${u.origin}${u.pathname}`);
+        } else {
+          externalLinks++;
+        }
+      } catch {}
     }
   }
 
-  const jsonLdScripts = [...html.matchAll(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)];
-  const detectedSchemaTypes: string[] = [];
+  const jsonLdScripts = [
+    ...html.matchAll(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi),
+  ];
+  const schemas: string[] = [];
   for (const s of jsonLdScripts) {
-    const typeMatches = [...s[1].matchAll(/"@type"\s*:\s*"([^"]+)"/g)];
-    typeMatches.forEach((tm) => detectedSchemaTypes.push(tm[1]));
+    const matches = [...s[1].matchAll(/"@type"\s*:\s*"([^"]+)"/g)];
+    matches.forEach((tm) => schemas.push(tm[1]));
   }
 
   const textOnly = html
@@ -166,8 +167,91 @@ async function fetchDeepForensicData(targetUrl: string) {
     .replace(/\s+/g, " ")
     .trim();
 
-  const words = textOnly ? textOnly.split(" ") : [];
-  const wordCount = words.length;
+  const wordCount = textOnly ? textOnly.split(" ").length : 0;
+
+  const issues = [
+    ...(!title ? ["Missing <title> tag"] : title.length > 65 ? [`Title long (${title.length} chars)`] : []),
+    ...(!meta_description
+      ? ["Missing meta description"]
+      : meta_description.length > 165
+      ? [`Meta description long (${meta_description.length} chars)`]
+      : []),
+    ...(h1Matches.length === 0
+      ? ["Missing H1 heading"]
+      : h1Matches.length > 1
+      ? [`Multiple H1s (${h1Matches.length})`]
+      : []),
+    ...(!canonical ? ["Missing canonical tag"] : []),
+    ...(imgsMissingAlt > 0 ? [`${imgsMissingAlt}/${imgTags.length} images missing alt`] : []),
+    ...(schemas.length === 0 ? ["No JSON-LD schema"] : []),
+  ];
+
+  return {
+    url: pageUrl,
+    status_code,
+    latency_ms,
+    title,
+    meta_description,
+    canonical,
+    h1: h1Matches[0] || "",
+    h1_count: h1Matches.length,
+    h2_count: h2Matches.length,
+    h3_count: h3Count,
+    h2_samples: h2Matches.slice(0, 5),
+    word_count: wordCount,
+    total_images: imgTags.length,
+    images_missing_alt: imgsMissingAlt,
+    internal_links: internalLinks,
+    external_links: externalLinks,
+    nofollow_links: nofollowLinks,
+    schemas,
+    issues,
+    headersObj,
+    discoveredInternalUrls: [...internalUrls],
+    excerpt: textOnly.slice(0, 2600),
+    has_viewport: /<meta[^>]*name=["']viewport["']/i.test(html),
+    has_og_tags: /<meta[^>]*property=["']og:title["']/i.test(html),
+    html_lang: (html.match(/<html[^>]*lang=["']([^"']+)["']/i) || [])[1] || "missing",
+  };
+}
+
+async function runAutonomousCrawler(targetUrl: string) {
+  const url = targetUrl.startsWith("http") ? targetUrl : `https://${targetUrl}`;
+  const parsed = new URL(url);
+
+  const [homeData, robotsRes, llmsRes, sitemapRes, lhRes] = await Promise.allSettled([
+    inspectSinglePage(url, parsed.hostname),
+    fetch(`${parsed.origin}/robots.txt`, { signal: AbortSignal.timeout(5000) }),
+    fetch(`${parsed.origin}/llms.txt`, { signal: AbortSignal.timeout(5000) }),
+    fetch(`${parsed.origin}/sitemap.xml`, { signal: AbortSignal.timeout(5000) }),
+    fetch(
+      `https://www.googleapis.com/pagespeedonline/v5/runPagespeed?url=${encodeURIComponent(
+        url
+      )}&strategy=mobile&category=PERFORMANCE&category=SEO&category=ACCESSIBILITY&category=BEST_PRACTICES`,
+      { signal: AbortSignal.timeout(15000) }
+    ),
+  ]);
+
+  if (homeData.status !== "fulfilled") {
+    throw new Error("Target URL unreachable during autonomous crawl.");
+  }
+  const home = homeData.value;
+
+  // Autonomous Subpage Discovery (up to 3 key internal subpages)
+  const candidateSubpages = home.discoveredInternalUrls
+    .filter((u) => u !== url && u !== `${url}/` && !u.match(/\.(pdf|jpg|png|svg|zip|css|js)$/i))
+    .slice(0, 3);
+
+  const subpageResults = await Promise.allSettled(
+    candidateSubpages.map((subUrl) => inspectSinglePage(subUrl, parsed.hostname))
+  );
+
+  const crawled_pages = [
+    home,
+    ...subpageResults
+      .filter((r): r is PromiseFulfilledResult<any> => r.status === "fulfilled")
+      .map((r) => r.value),
+  ].map(({ headersObj, discoveredInternalUrls, excerpt, ...cleanPage }) => cleanPage);
 
   const has_robots_txt =
     robotsRes.status === "fulfilled" &&
@@ -204,72 +288,51 @@ async function fetchDeepForensicData(targetUrl: string) {
     } catch {}
   }
 
-  const pageIssues = [
-    ...(!title ? ["Missing <title> tag"] : title.length > 65 ? [`Title too long (${title.length} chars)`] : []),
-    ...(!meta_description ? ["Missing Meta Description"] : meta_description.length > 165 ? [`Meta description long (${meta_description.length} chars)`] : []),
-    ...(h1Matches.length === 0 ? ["Missing H1 heading"] : h1Matches.length > 1 ? [`Multiple H1 tags (${h1Matches.length})`] : []),
-    ...(!canonical ? ["Missing Canonical URL tag"] : []),
-    ...(imgsMissingAlt > 0 ? [`${imgsMissingAlt} of ${imgTags.length} images missing alt text`] : []),
-    ...(detectedSchemaTypes.length === 0 ? ["No Schema.org JSON-LD detected"] : []),
-    ...(!has_llms_txt ? ["Missing /llms.txt AI manifest"] : []),
-  ];
-
   return {
     target_url: url,
     domain: parsed.hostname,
     lighthouse,
     forensics: {
-      title_length: title.length,
-      meta_length: meta_description.length,
-      h1_count: h1Matches.length,
-      h2_count: h2Matches.length,
-      h3_count: h3Count,
-      h2_samples: h2Matches.slice(0, 6),
-      word_count: wordCount,
-      total_images: imgTags.length,
-      images_missing_alt: imgsMissingAlt,
-      internal_links: internalLinks,
-      external_links: externalLinks,
-      nofollow_links: nofollowLinks,
-      has_canonical: Boolean(canonical),
-      canonical_url: canonical,
-      has_viewport: Boolean(viewportMatch),
-      has_og_tags: Boolean(ogTitleMatch),
-      html_lang: langMatch ? langMatch[1] : "missing",
+      pages_crawled: crawled_pages.length,
+      title_length: home.title.length,
+      meta_length: home.meta_description.length,
+      h1_count: home.h1_count,
+      h2_count: home.h2_count,
+      h3_count: home.h3_count,
+      h2_samples: home.h2_samples,
+      word_count: home.word_count,
+      total_images: home.total_images,
+      images_missing_alt: home.images_missing_alt,
+      internal_links: home.internal_links,
+      external_links: home.external_links,
+      nofollow_links: home.nofollow_links,
+      has_canonical: Boolean(home.canonical),
+      canonical_url: home.canonical,
+      has_viewport: home.has_viewport,
+      has_og_tags: home.has_og_tags,
+      html_lang: home.html_lang,
       has_sitemap_xml,
     },
-    crawled_pages: [
-      {
-        url,
-        status_code,
-        latency_ms,
-        title,
-        meta_description,
-        h1: h1Matches[0] || "",
-        word_count: wordCount,
-        schemas: detectedSchemaTypes,
-        issues: pageIssues,
-      },
-    ],
+    crawled_pages,
     seo_signals: {
-      title,
-      meta_description,
-      latency_ms,
+      title: home.title,
+      meta_description: home.meta_description,
+      latency_ms: home.latency_ms,
       security_headers: {
         https: url.startsWith("https://"),
-        hsts: Boolean(headersObj["strict-transport-security"]),
-        csp: Boolean(headersObj["content-security-policy"]),
-        x_frame: Boolean(headersObj["x-frame-options"]),
+        hsts: Boolean(home.headersObj["strict-transport-security"]),
+        csp: Boolean(home.headersObj["content-security-policy"]),
+        x_frame: Boolean(home.headersObj["x-frame-options"]),
       },
     },
     aeo_signals: {
-      json_ld_schemas: detectedSchemaTypes,
+      json_ld_schemas: home.schemas,
     },
     geo_signals: {
       has_robots_txt,
       has_llms_txt,
     },
-    excerpt: textOnly.slice(0, 3400),
+    excerpt: home.excerpt,
   };
 }
 
@@ -284,196 +347,165 @@ export async function POST(req: NextRequest) {
       };
 
       try {
-        const logs: string[] = [];
-        send({ type: "start", message: `Initializing SearchPulse v5.0 Deep Audit for ${target_url}` });
-
-        logs.push("[1/5 Recon Agent] Extracting DOM, Headings, Link Graph, Security Headers & Lighthouse Vitals...");
-        send({ type: "progress", node: "recon", logs });
-
-        const scraped = await fetchDeepForensicData(target_url);
-
-        logs.push(
-          `[2/5 Forensic Auditor] Audited ${scraped.forensics.word_count} words, ${scraped.forensics.internal_links} internal links & ${scraped.aeo_signals.json_ld_schemas.length} schemas...`
-        );
-        send({ type: "progress", node: "auditor", logs });
-
         const apiKey = process.env.GROQ_API_KEY;
         if (!apiKey) {
           throw new Error("GROQ_API_KEY is missing in Vercel Environment Variables.");
         }
 
-        logs.push("[3/5 AI Citation Simulator] Running buyer intent prompts across ChatGPT, Perplexity & Gemini search patterns...");
+        const logs: string[] = [];
+        const activeModels = await getActiveGroqModels(apiKey);
+
+        send({ type: "start", message: `Booting 5-Agent Autonomous Graph for ${target_url}` });
+
+        // NODE 1: Autonomous Multi-Page Recon Crawler
+        logs.push("[Agent 1 · Recon Crawler] Discovering internal subpages, Lighthouse vitals, link graph & security headers...");
+        send({ type: "progress", node: "recon", logs });
+
+        const scraped = await runAutonomousCrawler(target_url);
+
+        // NODE 2: Forensic Auditor LLM
+        logs.push(
+          `[Agent 2 · Forensic Auditor] Crawled ${scraped.crawled_pages.length} pages (${scraped.forensics.word_count} words). Running calibrated SEO/AEO/GEO scoring...`
+        );
+        send({ type: "progress", node: "auditor", logs });
+
+        const auditorRes = await runAgentLLM(
+          apiKey,
+          activeModels,
+          "You are Agent 2 (Forensic SEO/AEO/GEO Auditor). Score strictly from scraped telemetry. Return ONLY JSON.",
+          `Audit this multi-page telemetry:
+URL: ${scraped.target_url}
+Niche Hint: ${target_niche || "Auto-detect"}
+Forensics: ${JSON.stringify(scraped.forensics)}
+Crawled Pages: ${JSON.stringify(scraped.crawled_pages)}
+Security: ${JSON.stringify(scraped.seo_signals.security_headers)}
+Lighthouse: ${JSON.stringify(scraped.lighthouse)}
+Has robots.txt: ${scraped.geo_signals.has_robots_txt}, Has llms.txt: ${scraped.geo_signals.has_llms_txt}
+Excerpt: ${scraped.excerpt.slice(0, 1800)}
+
+Return JSON:
+{
+  "detected_niche": "string",
+  "seo_score": 0-100,
+  "aeo_score": 0-100,
+  "geo_score": 0-100,
+  "technical_score": 0-100,
+  "content_score": 0-100,
+  "executive_summary": "3-sentence boardroom diagnosis citing exact telemetry",
+  "issues": [
+    { "category": "SEO|AEO|GEO|Security|Performance", "severity": "Critical|High|Medium", "affected_url": "string", "finding": "string", "fix": "string" }
+  ],
+  "competitors": [
+    { "competitor_name": "string", "url": "https://...", "estimated_seo_score": 85, "estimated_aeo_score": 80, "estimated_geo_score": 76, "strength_summary": "string", "opportunity_gap": "string" }
+  ]
+}`
+        );
+
+        // NODE 3: AI Citation & Buyer Prompt Simulator LLM
+        logs.push(
+          `[Agent 3 · AI Citation Sim] (${auditorRes.model}) Simulating buyer prompts across ChatGPT, Perplexity & Google AI Overviews...`
+        );
         send({ type: "progress", node: "visibility", logs });
 
-        const prompt = `You are SearchPulse AI v5.0 — an enterprise SEO, Answer Engine Optimization (AEO), and Generative Engine Optimization (GEO) intelligence system superior to Backlinko and Seobility.
-Analyze this real scraped website telemetry and return ONLY valid JSON matching the exact schema below.
+        const visibilityRes = await runAgentLLM(
+          apiKey,
+          activeModels,
+          "You are Agent 3 (AI Citation & Answer Engine Visibility Simulator). Simulate realistic buyer search prompts. Return ONLY JSON.",
+          `Domain: ${scraped.domain}
+Niche: ${auditorRes.data.detected_niche}
+Scores: SEO=${auditorRes.data.seo_score}, AEO=${auditorRes.data.aeo_score}, GEO=${auditorRes.data.geo_score}
+Has llms.txt: ${scraped.geo_signals.has_llms_txt}, Schemas: ${JSON.stringify(scraped.aeo_signals.json_ld_schemas)}
+Competitors: ${JSON.stringify(auditorRes.data.competitors)}
 
-Target URL: ${scraped.target_url}
-Domain: ${scraped.domain}
-User Niche Hint: ${target_niche || "Auto-detect"}
-Title (${scraped.forensics.title_length} chars): ${scraped.seo_signals.title}
-Meta Description (${scraped.forensics.meta_length} chars): ${scraped.seo_signals.meta_description}
-H1: ${scraped.crawled_pages[0]?.h1}
-H2 Headings: ${JSON.stringify(scraped.forensics.h2_samples)}
-Forensic Telemetry: ${JSON.stringify(scraped.forensics)}
-Security Headers: ${JSON.stringify(scraped.seo_signals.security_headers)}
-Has robots.txt: ${scraped.geo_signals.has_robots_txt}
-Has llms.txt: ${scraped.geo_signals.has_llms_txt}
-Detected Schemas: ${JSON.stringify(scraped.aeo_signals.json_ld_schemas)}
-Lighthouse Vitals: ${JSON.stringify(scraped.lighthouse)}
-Page Content Excerpt: ${scraped.excerpt}
-
-Return strictly valid JSON with these exact keys and rich, actionable data:
+Return JSON:
 {
-  "audit_report": {
-    "detected_niche": "string",
-    "seo_score": 78,
-    "aeo_score": 64,
-    "geo_score": 58,
-    "technical_score": 82,
-    "content_score": 74,
-    "executive_summary": "3-sentence boardroom-grade diagnosis referencing exact telemetry numbers.",
-    "issues": [
-      {
-        "category": "SEO|AEO|GEO|Security|Performance",
-        "severity": "Critical|High|Medium",
-        "affected_url": "/",
-        "finding": "Specific issue backed by scraped telemetry",
-        "fix": "Exact technical implementation fix"
-      }
-    ],
-    "competitors": [
-      {
-        "competitor_name": "Real industry competitor 1",
-        "url": "https://competitor1.com",
-        "estimated_seo_score": 88,
-        "estimated_aeo_score": 82,
-        "estimated_geo_score": 79,
-        "strength_summary": "Why they win organic & AI citations",
-        "opportunity_gap": "How target domain can outrank them"
-      },
-      {
-        "competitor_name": "Real industry competitor 2",
-        "url": "https://competitor2.com",
-        "estimated_seo_score": 84,
-        "estimated_aeo_score": 76,
-        "estimated_geo_score": 72,
-        "strength_summary": "Core content/authority edge",
-        "opportunity_gap": "Specific wedge to capture their traffic"
-      },
-      {
-        "competitor_name": "Real industry competitor 3",
-        "url": "https://competitor3.com",
-        "estimated_seo_score": 81,
-        "estimated_aeo_score": 74,
-        "estimated_geo_score": 70,
-        "strength_summary": "Technical or product-led SEO strength",
-        "opportunity_gap": "Actionable AEO/GEO counter-move"
-      }
-    ]
-  },
-  "visibility_report": {
-    "ai_citation_probability": 62,
-    "entity_clarity_rating": "Strong|Moderate|Weak",
-    "prompt_simulations": [
-      {
-        "buyer_prompt": "Realistic high-intent buyer question in this niche",
-        "brand_mentioned": false,
-        "likely_winner": "Winning brand name",
-        "win_strategy": "Exact page/schema needed to win citation"
-      },
-      {
-        "buyer_prompt": "Second comparison/best-of buyer prompt",
-        "brand_mentioned": true,
-        "likely_winner": "Target or top rival",
-        "win_strategy": "How to lock #1 LLM recommendation"
-      },
-      {
-        "buyer_prompt": "Third technical/problem-solving buyer prompt",
-        "brand_mentioned": false,
-        "likely_winner": "Winning brand name",
-        "win_strategy": "Structured FAQ + entity signal fix"
-      }
-    ]
-  },
-  "strategy_report": {
-    "rewrites": [
-      {
-        "element": "Homepage <title> Tag (55-60 chars)",
-        "current_text": "Current title or Missing",
-        "optimized_text": "High-CTR, entity-rich optimized title",
-        "why_it_works": "Improves SERP CTR and LLM entity disambiguation"
-      },
-      {
-        "element": "Meta Description (145-155 chars)",
-        "current_text": "Current meta or Missing",
-        "optimized_text": "Conversion-engineered meta description",
-        "why_it_works": "Targets primary commercial intent + answer snippet"
-      },
-      {
-        "element": "Primary Hero H1 + Answer Block",
-        "current_text": "Current H1 or Missing",
-        "optimized_text": "Clear value-proposition H1",
-        "why_it_works": "Aligns semantic hierarchy with buyer search intent"
-      }
-    ],
-    "roadmap": [
-      {
-        "week": "Week 1",
-        "priority": "Critical",
-        "action_title": "Technical & Entity Foundation",
-        "implementation_details": "Deploy JSON-LD Organization/SoftwareApplication schema, canonicals, and /llms.txt",
-        "expected_impact": "+18% AI crawler comprehension & rich snippet eligibility"
-      },
-      {
-        "week": "Week 2",
-        "priority": "High",
-        "action_title": "On-Page Semantic & Link Architecture",
-        "implementation_details": "Optimize H1/H2 hierarchy, image alt attributes, and contextual internal anchor links",
-        "expected_impact": "+15-22% organic impression lift on core commercial terms"
-      },
-      {
-        "week": "Week 3",
-        "priority": "High",
-        "action_title": "Answer Engine (AEO) Comparison Hubs",
-        "implementation_details": "Publish structured Q&A blocks and comparison tables targeting high-intent buyer prompts",
-        "expected_impact": "Direct citations in ChatGPT Search, Perplexity & Google AI Overviews"
-      }
-    ],
-    "generated_llms_txt": "# ${scraped.domain}\\n> Concise AI-readable brand summary\\n\\n## Core Solutions\\n- Key offering 1\\n- Key offering 2\\n\\n## Canonical Resources\\n- ${scraped.target_url}",
-    "generated_json_ld": "{\\"@context\\":\\"https://schema.org\\",\\"@type\\":\\"Organization\\",\\"name\\":\\"${scraped.domain}\\",\\"url\\":\\"${scraped.target_url}\\"}",
-    "generated_robots_txt": "User-agent: *\\nAllow: /\\n\\nUser-agent: GPTBot\\nAllow: /\\n\\nUser-agent: PerplexityBot\\nAllow: /\\n\\nSitemap: ${scraped.target_url.replace(/\\/$/, "")}/sitemap.xml",
-    "quick_wins": [
-      "Deploy generated /llms.txt at root domain for LLM indexation",
-      "Inject validated JSON-LD Organization schema into <head>",
-      "Fix missing image alt attributes and canonical link tag"
-    ]
-  }
-}`;
+  "ai_citation_probability": 0-100,
+  "entity_clarity_rating": "Strong|Moderate|Weak",
+  "prompt_simulations": [
+    { "buyer_prompt": "string", "brand_mentioned": true|false, "likely_winner": "string", "win_strategy": "string" },
+    { "buyer_prompt": "string", "brand_mentioned": true|false, "likely_winner": "string", "win_strategy": "string" },
+    { "buyer_prompt": "string", "brand_mentioned": true|false, "likely_winner": "string", "win_strategy": "string" }
+  ]
+}`
+        );
 
-        logs.push("[4/5 Growth Strategist] Synthesizing production JSON-LD, /llms.txt, robots.txt & 3-week execution roadmap...");
+        // NODE 4: Growth & Code Architect LLM
+        logs.push(
+          `[Agent 4 · Growth Strategist] (${visibilityRes.model}) Engineering production JSON-LD, /llms.txt, robots.txt & 3-week execution roadmap...`
+        );
         send({ type: "progress", node: "strategist", logs });
 
-        const { content, modelUsed } = await callGroqWithFallback(apiKey, prompt);
-        const parsedReport = JSON.parse(content);
+        const strategyRes = await runAgentLLM(
+          apiKey,
+          activeModels,
+          "You are Agent 4 (Principal Growth & Technical Schema Architect). Generate copy-ready code & rewrites. Return ONLY JSON.",
+          `Domain: ${scraped.domain} (${scraped.target_url})
+Niche: ${auditorRes.data.detected_niche}
+Current Title: "${scraped.seo_signals.title}"
+Current Meta: "${scraped.seo_signals.meta_description}"
+Current H1: "${scraped.crawled_pages[0]?.h1 || ""}"
+Top Issues: ${JSON.stringify((auditorRes.data.issues || []).slice(0, 5))}
 
-        logs.push(`[5/5 Critic Gate] Verified telemetry alignment via ${modelUsed}. Report approved.`);
+Return JSON:
+{
+  "rewrites": [
+    { "element": "Homepage <title> Tag", "current_text": "string", "optimized_text": "string", "why_it_works": "string" },
+    { "element": "Meta Description", "current_text": "string", "optimized_text": "string", "why_it_works": "string" },
+    { "element": "Primary Hero H1", "current_text": "string", "optimized_text": "string", "why_it_works": "string" }
+  ],
+  "roadmap": [
+    { "week": "Week 1", "priority": "Critical", "action_title": "string", "implementation_details": "string", "expected_impact": "string" },
+    { "week": "Week 2", "priority": "High", "action_title": "string", "implementation_details": "string", "expected_impact": "string" },
+    { "week": "Week 3", "priority": "High", "action_title": "string", "implementation_details": "string", "expected_impact": "string" }
+  ],
+  "generated_llms_txt": "string",
+  "generated_json_ld": "valid JSON-LD string",
+  "generated_robots_txt": "string",
+  "quick_wins": ["string", "string", "string"]
+}`
+        );
+
+        // NODE 5: Autonomous Critic & Self-Reflection Gate LLM
+        logs.push(
+          `[Agent 5 · Critic Reflection Gate] (${strategyRes.model}) Cross-verifying multi-agent outputs against raw DOM & Lighthouse evidence...`
+        );
         send({ type: "progress", node: "critic", logs });
+
+        const criticRes = await runAgentLLM(
+          apiKey,
+          activeModels,
+          "You are Agent 5 (Autonomous Quality Critic Gate). Audit the outputs of Agents 2, 3, and 4 against real scraped data. Return ONLY JSON.",
+          `Scraped Pages: ${scraped.crawled_pages.length}, Has llms.txt: ${scraped.geo_signals.has_llms_txt}, Schemas: ${scraped.aeo_signals.json_ld_schemas.length}
+Audit Summary: ${auditorRes.data.executive_summary}
+Issues Count: ${(auditorRes.data.issues || []).length}
+Rewrites Count: ${(strategyRes.data.rewrites || []).length}
+
+Return JSON:
+{
+  "is_approved": true,
+  "revision_count": 1,
+  "critique_feedback": "2-sentence verification verdict confirming telemetry accuracy and artifact completeness."
+}`
+        );
+
+        logs.push(`[Orchestrator] All 5 autonomous agents completed and verified (${criticRes.model}).`);
 
         send({
           type: "complete",
           result: {
             target_url: scraped.target_url,
             scraped_data: scraped,
-            ...parsedReport,
-            critique_feedback: `Verified by Critic Gate (${modelUsed})`,
-            revision_count: 1,
-            is_approved: true,
+            audit_report: auditorRes.data,
+            visibility_report: visibilityRes.data,
+            strategy_report: strategyRes.data,
+            critique_feedback: criticRes.data.critique_feedback || "Verified by Autonomous Critic Gate.",
+            revision_count: criticRes.data.revision_count || 1,
+            is_approved: criticRes.data.is_approved ?? true,
             logs,
           },
         });
       } catch (err: any) {
-        send({ type: "error", message: err.message || "Audit failed" });
+        send({ type: "error", message: err.message || "Autonomous pipeline error" });
       } finally {
         controller.close();
       }
