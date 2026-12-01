@@ -9,6 +9,7 @@ import {
 } from "./AuthProjectModal";
 import { OnboardingWizard } from "./OnboardingWizard";
 import { MetricExplainerModal } from "./MetricExplainerModal";
+import { ScoreEvidencePanel } from "./ScoreEvidencePanel";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "";
 
@@ -496,7 +497,7 @@ export function AuditWorkspace({
               {sidebarOpen && (
                 <div>
                   <div className="font-black text-sm tracking-tight">SearchPulse AI</div>
-                  <div className="text-[10px] text-cyan-400 font-semibold">Workspace v7.3</div>
+                  <div className="text-[10px] text-cyan-400 font-semibold">Workspace v7.4</div>
                 </div>
               )}
             </button>
@@ -1003,6 +1004,11 @@ export function AuditWorkspace({
                 </div>
                 <p className="text-sm leading-relaxed">{result.audit_report?.executive_summary}</p>
               </Tilt3DCard>
+
+              <ScoreEvidencePanel
+                checks={result.audit_report?.score_checks}
+                botPolicy={result.scraped_data?.geo_signals?.bot_policy}
+              />
 
               {activeTab === "bugs" && (
                 <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">

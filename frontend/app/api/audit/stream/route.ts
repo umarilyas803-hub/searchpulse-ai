@@ -4,6 +4,10 @@ import { checkRateLimit, getClientIdentifier } from "../../../../lib/security/ra
 import { validateAuditPayload } from "../../../../lib/security/validation";
 import { getCurrentSession } from "../../../../lib/auth/session";
 import { saveCrawlForOrg } from "../../../../lib/db/store";
+import {
+  computeDeterministicScores,
+  parseRobotsDirectives,
+} from "../../../../lib/audit/scoring";
 
 export const maxDuration = 60;
 
@@ -379,10 +383,10 @@ async function crawlSiteSummary(rawUrl: string) {
   }
   const home = homeRes.value;
 
-  const has_robots_txt =
-    robotsRes.status === "fulfilled" &&
-    robotsRes.value.ok &&
-    !(await robotsRes.value.text()).toLowerCase().includes("<html");
+  const robotsRaw =
+    robotsRes.status === "fulfilled" && robotsRes.value.ok ? await robotsRes.value.text() : "";
+  const has_robots_txt = Boolean(robotsRaw) && !robotsRaw.toLowerCase().includes("<html");
+  const bot_policy = parseRobotsDirectives(has_robots_txt ? robotsRaw : "");
 
   const has_llms_txt =
     llmsRes.status === "fulfilled" &&
@@ -399,6 +403,7 @@ async function crawlSiteSummary(rawUrl: string) {
     domain: safeParsed.hostname,
     home,
     has_robots_txt,
+    bot_policy,
     has_llms_txt,
     has_sitemap_xml,
   };
@@ -440,18 +445,18 @@ export async function POST(req: NextRequest) {
       try {
         const apiKey = process.env.GROQ_API_KEY;
         if (!apiKey) {
-          throw new Error("GROQ_API_KEY is missing in Vercel Environment Variables.");
+          throw new Error("GROQ_API_KEY is missing in Server Environment Variables.");
         }
 
         const logs: string[] = [];
         const activeModels = await getActiveGroqModels(apiKey);
 
-        send({ type: "start", message: "Booting SearchPulse Apex Suite v7.0 Swarm" });
+        send({ type: "start", message: "Booting SearchPulse Phase 4 Deterministic Swarm" });
 
         logs.push(
-          `[Swarm 01 · Bug & Recon Crawler] Scanning ${target_url}${
+          `[Swarm 01 · Forensic Crawler] Probing ${target_url}${
             competitor_url ? ` + live rival ${competitor_url}` : ""
-          }, DOM bugs & Google Lighthouse...`
+          }, robots.txt AI-bot directives & internal links...`
         );
         send({ type: "progress", node: "recon", logs });
 
@@ -484,11 +489,32 @@ export async function POST(req: NextRequest) {
               u !== `${targetBundle.url}/` &&
               !u.match(/\.(pdf|jpg|png|svg|zip|css|js)$/i)
           )
-          .slice(0, 3);
+          .slice(0, 4);
 
         const subCrawls = await Promise.allSettled(
           subUrls.map((u) => forensicCrawlPage(u, targetBundle.domain))
         );
+
+        const broken_links: Array<{ url: string; status: number }> = [];
+        subCrawls.forEach((res, idx) => {
+          if (res.status === "fulfilled" && res.value.status_code >= 400) {
+            broken_links.push({ url: subUrls[idx], status: res.value.status_code });
+          } else if (res.status === "rejected") {
+            broken_links.push({ url: subUrls[idx], status: 0 });
+          }
+        });
+
+        const allDetectedBugs = [...targetBundle.home.detected_bugs];
+        if (broken_links.length > 0) {
+          allDetectedBugs.unshift({
+            type: "Broken Internal Link (4xx/5xx)",
+            severity: "Critical",
+            detail: `${broken_links.length} internal link(s) failed HTTP verification: ${broken_links
+              .map((b) => `${b.url} (${b.status || "unreachable"})`)
+              .join(", ")}`,
+            fix: "Update or 301-redirect broken internal anchor URLs to live routes.",
+          });
+        }
 
         const crawled_pages = [
           targetBundle.home,
@@ -540,7 +566,8 @@ export async function POST(req: NextRequest) {
           domain: targetBundle.domain,
           lighthouse,
           live_competitor_benchmark: liveCompetitorBenchmark,
-          detected_bugs: targetBundle.home.detected_bugs,
+          detected_bugs: allDetectedBugs,
+          broken_links,
           forensics: {
             pages_crawled: crawled_pages.length,
             html_size_kb: targetBundle.home.html_size_kb,
@@ -587,12 +614,16 @@ export async function POST(req: NextRequest) {
           geo_signals: {
             has_robots_txt: targetBundle.has_robots_txt,
             has_llms_txt: targetBundle.has_llms_txt,
+            bot_policy: targetBundle.bot_policy,
           },
           excerpt: targetBundle.home.excerpt,
         };
 
+        // Compute deterministic weighted scores before LLM narrative synthesis
+        const deterministic = computeDeterministicScores(scraped);
+
         logs.push(
-          `[Swarm 02 & 03 · Parallel Reasoning] Found ${scraped.detected_bugs.length} DOM/layout bugs across ${crawled_pages.length} pages. Running calibrated scoring & AI citation simulation...`
+          `[Swarm 02 · Deterministic Rubric] Computed verified scores (SEO:${deterministic.seo_score}, AEO:${deterministic.aeo_score}, GEO:${deterministic.geo_score}) across ${deterministic.checks.length} telemetry checks.`
         );
         send({ type: "progress", node: "auditor", logs });
 
@@ -600,29 +631,21 @@ export async function POST(req: NextRequest) {
           runAgentLLM(
             apiKey,
             activeModels,
-            "You are Swarm Agent 02 (Principal SEO/AEO/GEO/EEAT & Web Bug Forensic Auditor). Compute calibrated 0-100 scores strictly from real telemetry. Return ONLY JSON.",
+            "You are Swarm Agent 02 (Principal SEO/AEO/GEO/EEAT Narrative Analyst). Synthesize boardroom diagnosis, prioritized issues, and competitor intelligence grounded strictly in the verified scores and telemetry provided. Return ONLY JSON.",
             `Target Telemetry:
 URL: ${scraped.target_url}
 Niche Hint: ${target_niche || "Auto-detect"}
-Forensics: ${JSON.stringify(scraped.forensics)}
+Deterministic Scores: SEO=${deterministic.seo_score}, AEO=${deterministic.aeo_score}, GEO=${deterministic.geo_score}, Technical=${deterministic.technical_score}, Content=${deterministic.content_score}, EEAT=${deterministic.eeat_score}
+Failed Checks: ${JSON.stringify(deterministic.checks.filter((c) => !c.passed))}
 Detected Bugs: ${JSON.stringify(scraped.detected_bugs)}
-Security: ${JSON.stringify(scraped.seo_signals.security_headers)}
-Lighthouse: ${JSON.stringify(scraped.lighthouse)}
-Has robots.txt: ${scraped.geo_signals.has_robots_txt}, Has llms.txt: ${scraped.geo_signals.has_llms_txt}
-Schemas: ${JSON.stringify(scraped.aeo_signals.json_ld_schemas)}
+Bot Policy: ${JSON.stringify(scraped.geo_signals.bot_policy)}
 Live Crawled Competitor Benchmark: ${JSON.stringify(liveCompetitorBenchmark)}
-Excerpt: ${scraped.excerpt.slice(0, 1600)}
+Excerpt: ${scraped.excerpt.slice(0, 1500)}
 
 Return JSON:
 {
   "detected_niche": "string",
-  "seo_score": 0-100,
-  "aeo_score": 0-100,
-  "geo_score": 0-100,
-  "technical_score": 0-100,
-  "content_score": 0-100,
-  "eeat_score": 0-100,
-  "executive_summary": "3-sentence boardroom diagnosis referencing exact numbers, bugs, and competitor delta",
+  "executive_summary": "3-sentence boardroom diagnosis referencing exact verified metrics, bugs, and competitor delta",
   "issues": [
     { "category": "SEO|AEO|GEO|EEAT|Bug|Security|Performance", "severity": "Critical|High|Medium", "affected_url": "string", "finding": "string", "fix": "string" }
   ],
@@ -638,7 +661,7 @@ Return JSON:
             `Domain: ${scraped.domain}
 Niche: ${target_niche || "Technology / Services"}
 Title: ${scraped.seo_signals.title}
-Has llms.txt: ${scraped.geo_signals.has_llms_txt}, Schemas: ${JSON.stringify(scraped.aeo_signals.json_ld_schemas)}
+Has llms.txt: ${scraped.geo_signals.has_llms_txt}, Bot Policy: ${JSON.stringify(scraped.geo_signals.bot_policy)}, Schemas: ${JSON.stringify(scraped.aeo_signals.json_ld_schemas)}
 Question Headings: ${scraped.forensics.question_headings}
 Live Competitor: ${JSON.stringify(liveCompetitorBenchmark)}
 
@@ -656,6 +679,19 @@ Return JSON:
           ),
         ]);
 
+        // Merge deterministic numeric scores with LLM narrative findings
+        const mergedAuditReport = {
+          ...auditorRes.data,
+          seo_score: deterministic.seo_score,
+          aeo_score: deterministic.aeo_score,
+          geo_score: deterministic.geo_score,
+          technical_score: deterministic.technical_score,
+          content_score: deterministic.content_score,
+          eeat_score: deterministic.eeat_score,
+          overall_score: deterministic.overall_score,
+          score_checks: deterministic.checks,
+        };
+
         send({ type: "progress", node: "visibility", logs });
 
         logs.push(
@@ -664,13 +700,13 @@ Return JSON:
         send({ type: "progress", node: "strategist", logs });
 
         const strategyPromptBase = `Domain: ${scraped.domain} (${scraped.target_url})
-Niche: ${auditorRes.data.detected_niche}
+Niche: ${mergedAuditReport.detected_niche}
 Current Title: "${scraped.seo_signals.title}"
 Current Meta: "${scraped.seo_signals.meta_description}"
 Current H1: "${scraped.crawled_pages[0]?.h1 || ""}"
 Detected Bugs: ${JSON.stringify(scraped.detected_bugs)}
-Top Issues: ${JSON.stringify((auditorRes.data.issues || []).slice(0, 6))}
-Competitors: ${JSON.stringify(auditorRes.data.competitors)}
+Top Issues: ${JSON.stringify((mergedAuditReport.issues || []).slice(0, 6))}
+Competitors: ${JSON.stringify(mergedAuditReport.competitors)}
 
 Return JSON:
 {
@@ -713,7 +749,7 @@ Return JSON:
           activeModels,
           "You are Swarm Agent 05 (Autonomous Quality Critic Gate). Score quality 0-100. If < 82 or generic, set needs_revision=true with concrete fix instructions. Return ONLY JSON.",
           `Domain: ${scraped.domain}
-Audit Scores: SEO=${auditorRes.data.seo_score}, AEO=${auditorRes.data.aeo_score}, GEO=${auditorRes.data.geo_score}, EEAT=${auditorRes.data.eeat_score}
+Audit Scores: SEO=${mergedAuditReport.seo_score}, AEO=${mergedAuditReport.aeo_score}, GEO=${mergedAuditReport.geo_score}, EEAT=${mergedAuditReport.eeat_score}
 Generated llms.txt length: ${(strategyRes.data.generated_llms_txt || "").length}
 Generated JSON-LD length: ${(strategyRes.data.generated_json_ld || "").length}
 Rewrites count: ${(strategyRes.data.rewrites || []).length}
@@ -751,7 +787,7 @@ Return JSON:
         const finalResult = {
           target_url: scraped.target_url,
           scraped_data: scraped,
-          audit_report: auditorRes.data,
+          audit_report: mergedAuditReport,
           visibility_report: visibilityRes.data,
           strategy_report: strategyRes.data,
           critique_feedback:
