@@ -1,49 +1,37 @@
 import type { Metadata, Viewport } from "next";
 import "./globals.css";
+import { ThemeProvider } from "../components/ThemeProvider";
 
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
-  themeColor: "#040711",
+  themeColor: "#080B14",
 };
 
 export const metadata: Metadata = {
   metadataBase: new URL("https://searchpulse-ai.vercel.app"),
   title: {
-    default: "SearchPulse AI — Autonomous SEO, AEO & GEO Audit Intelligence Platform",
+    default: "SearchPulse AI — Autonomous Search Growth Intelligence Platform",
     template: "%s | SearchPulse AI",
   },
   description:
-    "Run autonomous 5-agent SEO, Answer Engine (AEO), Generative Engine (GEO), website bug detection, and live competitor radar audits with production JSON-LD & /llms.txt generation.",
-  keywords: [
-    "AI SEO audit tool",
-    "AEO Answer Engine Optimization",
-    "GEO Generative Engine Optimization",
-    "llms.txt generator",
-    "website bug scanner",
-    "competitor SEO radar",
-    "SearchPulse AI",
-  ],
+    "Discover. Analyze. Optimize. Dominate. Autonomous multi-agent SEO, AEO, GEO, DOM bug detection, and competitor intelligence platform.",
   alternates: {
     canonical: "https://searchpulse-ai.vercel.app",
   },
   openGraph: {
-    title: "SearchPulse AI — Enterprise SEO, AEO & GEO Intelligence",
+    title: "SearchPulse AI — Autonomous Search Growth Intelligence Platform",
     description:
-      "Autonomous 5-agent web crawler, website bug detector, 6-axis competitor radar, and AI citation simulator.",
+      "Audit technical SEO, DOM bugs, Answer Engine schemas, and Generative Engine readiness (/llms.txt) in one autonomous workflow.",
     url: "https://searchpulse-ai.vercel.app",
     siteName: "SearchPulse AI",
     type: "website",
   },
   twitter: {
     card: "summary_large_image",
-    title: "SearchPulse AI — Autonomous SEO, AEO & GEO Platform",
+    title: "SearchPulse AI — Autonomous Search Growth Intelligence",
     description:
-      "Audit websites for Google, ChatGPT Search, Perplexity & AI Overviews in seconds.",
-  },
-  robots: {
-    index: true,
-    follow: true,
+      "Multi-agent SEO, AEO, GEO & website bug intelligence with live competitor radar.",
   },
 };
 
@@ -77,15 +65,7 @@ export default function RootLayout({
             name: "What is SearchPulse AI?",
             acceptedAnswer: {
               "@type": "Answer",
-              text: "SearchPulse AI is an autonomous 5-agent platform that audits websites across SEO, Answer Engine Optimization (AEO), Generative Engine Optimization (GEO), DOM/layout bugs, and live competitor benchmarks.",
-            },
-          },
-          {
-            "@type": "Question",
-            name: "How does SearchPulse AI optimize websites for ChatGPT and Perplexity?",
-            acceptedAnswer: {
-              "@type": "Answer",
-              text: "SearchPulse AI inspects /llms.txt manifests, Schema.org JSON-LD entities, question-based headings, and AI crawler permissions, then generates copy-ready files to boost AI search citations.",
+              text: "SearchPulse AI is an autonomous multi-agent platform that audits websites across SEO, AEO, GEO, DOM/layout bugs, and live competitor benchmarks.",
             },
           },
         ],
@@ -94,14 +74,16 @@ export default function RootLayout({
   };
 
   return (
-    <html lang="en" className="dark">
+    <html lang="en" className="dark" suppressHydrationWarning>
       <head>
         <script
           type="application/ld+json"
           dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
         />
       </head>
-      <body className="bg-[#040711] text-slate-100 antialiased">{children}</body>
+      <body className="antialiased">
+        <ThemeProvider>{children}</ThemeProvider>
+      </body>
     </html>
   );
 }
