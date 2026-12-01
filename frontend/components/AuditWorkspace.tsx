@@ -2,6 +2,13 @@
 
 import React, { useState, useEffect, useRef } from "react";
 import { useTheme } from "./ThemeProvider";
+import {
+  AuthProjectModal,
+  UserSession,
+  WorkspaceProject,
+} from "./AuthProjectModal";
+import { OnboardingWizard } from "./OnboardingWizard";
+import { MetricExplainerModal } from "./MetricExplainerModal";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "";
 
@@ -171,7 +178,14 @@ export function AuditWorkspace({
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
-  const [workspaceName, setWorkspaceName] = useState("ILYVANTA Growth Workspace");
+
+  // Phase 3: Authenticated Session, Organization Projects, Onboarding & Rubric Modal
+  const [session, setSession] = useState<UserSession | null>(null);
+  const [projects, setProjects] = useState<WorkspaceProject[]>([]);
+  const [selectedProjectId, setSelectedProjectId] = useState<string>("");
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [rubricOpen, setRubricOpen] = useState(false);
+  const [showOnboarding, setShowOnboarding] = useState(false);
 
   const [url, setUrl] = useState(initialPreset?.url || "https://umarilyas803-hub.github.io/");
   const [competitorUrl, setCompetitorUrl] = useState(initialPreset?.competitor || "");
@@ -197,7 +211,49 @@ export function AuditWorkspace({
   const [chatLoading, setChatLoading] = useState(false);
   const [messages, setMessages] = useState<Array<{ role: "user" | "ai"; text: string }>>([]);
 
-  // Keyboard shortcut Ctrl+K / Cmd+K for Command Palette
+  // Hydrate Session, Projects & Onboarding Flag
+  useEffect(() => {
+    (async () => {
+      try {
+        const res = await fetch("/api/v1/auth");
+        if (res.ok) {
+          const data = await res.json();
+          if (data.authenticated && data.session) {
+            setSession(data.session);
+          }
+        }
+      } catch {}
+    })();
+
+    try {
+      const dismissed = localStorage.getItem("searchpulse_onboarding_dismissed");
+      if (!dismissed) setShowOnboarding(true);
+      const stored = localStorage.getItem("searchpulse_v7_history");
+      if (stored) setHistory(JSON.parse(stored));
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    if (!session) {
+      setProjects([]);
+      setSelectedProjectId("");
+      return;
+    }
+    (async () => {
+      try {
+        const res = await fetch("/api/v1/projects");
+        if (res.ok) {
+          const data = await res.json();
+          const list: WorkspaceProject[] = data.projects || [];
+          setProjects(list);
+          if (list.length > 0 && !selectedProjectId) {
+            setSelectedProjectId(list[0].id);
+          }
+        }
+      } catch {}
+    })();
+  }, [session]);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
@@ -206,17 +262,12 @@ export function AuditWorkspace({
       } else if (e.key === "Escape") {
         setCmdOpen(false);
         setNotifOpen(false);
+        setAuthModalOpen(false);
+        setRubricOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
-
-  useEffect(() => {
-    try {
-      const stored = localStorage.getItem("searchpulse_v7_history");
-      if (stored) setHistory(JSON.parse(stored));
-    } catch {}
   }, []);
 
   useEffect(() => {
@@ -233,6 +284,22 @@ export function AuditWorkspace({
       );
     }
   }, [result]);
+
+  const dismissOnboarding = () => {
+    setShowOnboarding(false);
+    try {
+      localStorage.setItem("searchpulse_onboarding_dismissed", "1");
+    } catch {}
+  };
+
+  const handleSelectProject = (projectId: string) => {
+    setSelectedProjectId(projectId);
+    const found = projects.find((p) => p.id === projectId);
+    if (found) {
+      setUrl(found.target_url);
+      setNiche(found.target_niche);
+    }
+  };
 
   const persistScan = (res: any) => {
     try {
@@ -256,8 +323,16 @@ export function AuditWorkspace({
     } catch {}
   };
 
-  const runAutonomousAudit = async () => {
-    if (!url.trim()) return;
+  const runAutonomousAudit = async (override?: {
+    url: string;
+    competitor: string;
+    niche: string;
+  }) => {
+    const targetUrlToRun = override?.url ?? url;
+    const compUrlToRun = override?.competitor ?? competitorUrl;
+    const nicheToRun = override?.niche ?? niche;
+
+    if (!targetUrlToRun.trim()) return;
     setLoading(true);
     setError(null);
     setLogs([]);
@@ -269,11 +344,17 @@ export function AuditWorkspace({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          target_url: url,
-          target_niche: niche,
-          competitor_url: competitorUrl,
+          target_url: targetUrlToRun,
+          target_niche: nicheToRun,
+          competitor_url: compUrlToRun,
+          project_id: selectedProjectId || undefined,
         }),
       });
+
+      if (!response.ok && response.headers.get("content-type")?.includes("application/json")) {
+        const errJson = await response.json();
+        throw new Error(errJson.error || "Audit request rejected.");
+      }
 
       if (!response.body) throw new Error("Streaming connection unavailable.");
 
@@ -383,13 +464,28 @@ export function AuditWorkspace({
 
   return (
     <div className="min-h-screen flex flex-col lg:flex-row">
-      {/* Collapsible Sidebar (Desktop & Tablet) */}
+      {/* Modals */}
+      <AuthProjectModal
+        open={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+        session={session}
+        onSessionChange={setSession}
+        onProjectCreated={(p) => {
+          setProjects((prev) => [...prev, p]);
+          setSelectedProjectId(p.id);
+          setUrl(p.target_url);
+          setNiche(p.target_niche);
+        }}
+      />
+      <MetricExplainerModal open={rubricOpen} onClose={() => setRubricOpen(false)} />
+
+      {/* Collapsible Sidebar */}
       <aside
         className={`no-print border-b lg:border-b-0 lg:border-r sp-surface transition-all duration-200 ${
           sidebarOpen ? "lg:w-64" : "lg:w-20"
         } shrink-0 flex flex-col justify-between p-4`}
       >
-        <div className="space-y-6">
+        <div className="space-y-5">
           <div className="flex items-center justify-between">
             <button onClick={onBackToLanding} className="flex items-center gap-2.5 text-left">
               <div className="h-9 w-9 shrink-0 rounded-xl bg-gradient-to-br from-[#22D3EE] via-[#8B5CF6] to-[#B8F34A] p-[1.5px]">
@@ -400,7 +496,7 @@ export function AuditWorkspace({
               {sidebarOpen && (
                 <div>
                   <div className="font-black text-sm tracking-tight">SearchPulse AI</div>
-                  <div className="text-[10px] text-cyan-400 font-semibold">Hybrid Suite v7.1</div>
+                  <div className="text-[10px] text-cyan-400 font-semibold">Workspace v7.3</div>
                 </div>
               )}
             </button>
@@ -414,19 +510,42 @@ export function AuditWorkspace({
           </div>
 
           {sidebarOpen && (
-            <div className="space-y-1">
-              <label className="text-[10px] font-bold uppercase tracking-wider sp-text-muted">
-                Active Workspace
-              </label>
-              <select
-                value={workspaceName}
-                onChange={(e) => setWorkspaceName(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl border sp-surface-muted text-xs font-semibold focus:outline-none focus:border-cyan-400"
-              >
-                <option>ILYVANTA Growth Workspace</option>
-                <option>Client Audit Sandbox</option>
-                <option>Personal SaaS Portfolio</option>
-              </select>
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-bold uppercase tracking-wider sp-text-muted">
+                  Organization & Projects
+                </span>
+                <button
+                  onClick={() => setAuthModalOpen(true)}
+                  className="text-[11px] font-bold text-cyan-400 hover:underline"
+                >
+                  {session ? "+ Project" : "Sign In"}
+                </button>
+              </div>
+
+              {session ? (
+                <div className="space-y-1.5">
+                  <div className="text-xs font-bold truncate">{session.organizationName}</div>
+                  <select
+                    value={selectedProjectId}
+                    onChange={(e) => handleSelectProject(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl border sp-surface-muted text-xs font-semibold focus:outline-none focus:border-cyan-400"
+                  >
+                    {projects.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} ({p.domain})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : (
+                <button
+                  onClick={() => setAuthModalOpen(true)}
+                  className="w-full px-3 py-2 rounded-xl border border-dashed border-cyan-500/40 text-xs font-semibold text-cyan-400 hover:bg-cyan-500/10 text-left transition"
+                >
+                  Guest Sandbox · Sign in to save multi-project history
+                </button>
+              )}
             </div>
           )}
 
@@ -457,6 +576,12 @@ export function AuditWorkspace({
         {sidebarOpen && (
           <div className="hidden lg:block pt-4 border-t sp-surface space-y-2">
             <button
+              onClick={() => setRubricOpen(true)}
+              className="w-full px-3 py-2 rounded-xl border sp-surface-muted text-xs font-semibold hover:border-purple-400 transition"
+            >
+              Scoring Rubric & Telemetry
+            </button>
+            <button
               onClick={onBackToLanding}
               className="w-full px-3 py-2 rounded-xl border sp-surface-muted text-xs font-semibold hover:border-cyan-400 transition"
             >
@@ -466,9 +591,9 @@ export function AuditWorkspace({
         )}
       </aside>
 
-      {/* Main Application Content */}
+      {/* Main Content */}
       <div className="flex-1 min-w-0">
-        {/* Top Utility Bar */}
+        {/* Top Utility Header */}
         <header className="no-print sticky top-0 z-30 backdrop-blur-xl border-b sp-surface/85 px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <button
@@ -478,9 +603,12 @@ export function AuditWorkspace({
               <span>Quick Command...</span>
               <kbd className="px-1.5 py-0.5 rounded bg-slate-500/15 text-[10px] font-mono">Ctrl K</kbd>
             </button>
-            <span className="hidden sm:inline text-xs sp-text-muted truncate">
-              Project: <strong className="text-cyan-400">{url}</strong>
-            </span>
+            <button
+              onClick={() => setShowOnboarding(true)}
+              className="hidden md:inline-flex px-2.5 py-1 rounded-lg text-[11px] font-semibold text-cyan-400 hover:bg-cyan-500/10 transition"
+            >
+              Setup Wizard
+            </button>
           </div>
 
           <div className="flex items-center gap-2 relative">
@@ -502,9 +630,15 @@ export function AuditWorkspace({
             )}
 
             <button
+              onClick={() => setAuthModalOpen(true)}
+              className="px-3 py-1.5 rounded-xl border sp-surface-muted text-xs font-semibold hover:border-cyan-400 transition"
+            >
+              {session ? session.fullName : "Account"}
+            </button>
+
+            <button
               onClick={() => setNotifOpen((n) => !n)}
-              aria-label="Notifications"
-              className="px-2.5 py-1.5 rounded-xl border sp-surface-muted text-xs font-semibold relative hover:border-cyan-400 transition"
+              className="hidden sm:inline-flex px-2.5 py-1.5 rounded-xl border sp-surface-muted text-xs font-semibold hover:border-cyan-400 transition"
             >
               Alerts ({history.length})
             </button>
@@ -520,7 +654,7 @@ export function AuditWorkspace({
               <div className="absolute right-0 top-11 w-72 p-4 rounded-2xl border sp-surface shadow-2xl z-50 space-y-2">
                 <div className="text-xs font-bold">Recent Swarm Activity</div>
                 {history.length === 0 ? (
-                  <p className="text-xs sp-text-muted">No completed audits in this browser session yet.</p>
+                  <p className="text-xs sp-text-muted">No completed audits in this session yet.</p>
                 ) : (
                   history.slice(0, 4).map((h) => (
                     <div key={h.id} className="text-[11px] p-2 rounded-xl sp-surface-muted">
@@ -548,20 +682,25 @@ export function AuditWorkspace({
               </div>
               {[
                 {
+                  label: "Open Workspace Account & Project Manager",
+                  act: () => {
+                    setCmdOpen(false);
+                    setAuthModalOpen(true);
+                  },
+                },
+                {
+                  label: "Open Transparent Scoring Rubric",
+                  act: () => {
+                    setCmdOpen(false);
+                    setRubricOpen(true);
+                  },
+                },
+                {
                   label: "Run Portfolio vs Linear Benchmark",
                   act: () => {
                     setUrl("https://umarilyas803-hub.github.io/");
                     setCompetitorUrl("https://linear.app");
                     setNiche("Web & AI Automation");
-                    setCmdOpen(false);
-                  },
-                },
-                {
-                  label: "Run SearchPulse AI Self-Audit",
-                  act: () => {
-                    setUrl("https://searchpulse-ai.vercel.app");
-                    setCompetitorUrl("");
-                    setNiche("AI Search Intelligence SaaS");
                     setCmdOpen(false);
                   },
                 },
@@ -586,6 +725,21 @@ export function AuditWorkspace({
         )}
 
         <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
+          {/* Guided Onboarding Wizard */}
+          {showOnboarding && (
+            <OnboardingWizard
+              open={showOnboarding}
+              onDismiss={dismissOnboarding}
+              onComplete={(cfg) => {
+                setUrl(cfg.url);
+                setCompetitorUrl(cfg.competitor);
+                setNiche(cfg.niche);
+                dismissOnboarding();
+                runAutonomousAudit(cfg);
+              }}
+            />
+          )}
+
           {/* Mission Control + History */}
           <section className="no-print grid grid-cols-1 lg:grid-cols-3 gap-5">
             <Tilt3DCard className="lg:col-span-2 p-5 space-y-4">
@@ -666,11 +820,15 @@ export function AuditWorkspace({
               </div>
 
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <span className="text-xs sp-text-muted">
-                  Distinguishes live DOM/PSI telemetry from AI-modeled simulations transparently.
-                </span>
                 <button
-                  onClick={runAutonomousAudit}
+                  type="button"
+                  onClick={() => setRubricOpen(true)}
+                  className="text-xs text-left text-cyan-400 hover:underline"
+                >
+                  How scores work: Verified Telemetry vs AI Modeled Estimates →
+                </button>
+                <button
+                  onClick={() => runAutonomousAudit()}
                   disabled={loading}
                   className="w-full sm:w-auto px-6 py-3 rounded-xl font-bold text-xs bg-gradient-to-r from-[#22D3EE] via-blue-500 to-[#8B5CF6] text-white shadow-lg shadow-cyan-500/20 hover:brightness-110 disabled:opacity-50 transition"
                 >
@@ -776,7 +934,6 @@ export function AuditWorkspace({
           {/* Audit Report Results */}
           {result && (
             <div className="space-y-6">
-              {/* 6 Score Cards with Data Honesty Labels */}
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
                 {[
                   {
@@ -835,7 +992,6 @@ export function AuditWorkspace({
                 ))}
               </div>
 
-              {/* Executive Diagnosis */}
               <Tilt3DCard className="p-5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-bold uppercase tracking-wider text-cyan-400">
@@ -848,7 +1004,6 @@ export function AuditWorkspace({
                 <p className="text-sm leading-relaxed">{result.audit_report?.executive_summary}</p>
               </Tilt3DCard>
 
-              {/* Tab Views */}
               {activeTab === "bugs" && (
                 <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
                   <Tilt3DCard className="lg:col-span-2 p-5 space-y-4">
