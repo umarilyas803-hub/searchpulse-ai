@@ -1,6 +1,9 @@
 import { NextRequest } from "next/server";
 import { assertSafePublicUrl, safeFetch } from "../../../../lib/security/ssrf";
-import { checkRateLimit, getClientIdentifier } from "../../../../lib/security/rate-limit";
+import {
+  checkRateLimit,
+  getClientIdentifier,
+} from "../../../../lib/security/rate-limit";
 import { validateAuditPayload } from "../../../../lib/security/validation";
 import { getCurrentSession } from "../../../../lib/auth/session";
 import { saveCrawlForOrg } from "../../../../lib/db/store";
@@ -22,7 +25,7 @@ async function getActiveGroqModels(apiKey: string): Promise<string[]> {
   try {
     const res = await fetch("https://api.groq.com/openai/v1/models", {
       headers: { Authorization: `Bearer ${apiKey}` },
-      signal: AbortSignal.timeout(4500),
+      signal: AbortSignal.timeout(4000),
     });
     if (res.ok) {
       const json = await res.json();
@@ -37,10 +40,19 @@ async function getActiveGroqModels(apiKey: string): Promise<string[]> {
         );
       const ranked = priority.filter((p) => ids.includes(p));
       const others = ids.filter((id) => !ranked.includes(id));
-      if (ranked.length + others.length > 0) return [...ranked, ...others].slice(0, 4);
+      if (ranked.length + others.length > 0) {
+        return [...ranked, ...others].slice(0, 2);
+      }
     }
   } catch {}
   return ["llama-3.1-8b-instant", "openai/gpt-oss-120b"];
+}
+
+function cleanJsonString(raw: string): string {
+  return raw
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
 }
 
 async function runAgentLLM(
@@ -48,33 +60,38 @@ async function runAgentLLM(
   models: string[],
   systemPrompt: string,
   userPrompt: string,
-  temperature = 0.15
+  temperature = 0.15,
+  timeoutMs = 11000
 ): Promise<{ data: any; model: string }> {
   let lastErr = "No Groq model responded";
   for (const model of models) {
     try {
-      const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          model,
-          response_format: { type: "json_object" },
-          temperature,
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: userPrompt },
-          ],
-        }),
-        signal: AbortSignal.timeout(20000),
-      });
+      const res = await fetch(
+        "https://api.groq.com/openai/v1/chat/completions",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model,
+            response_format: { type: "json_object" },
+            temperature,
+            messages: [
+              { role: "system", content: systemPrompt },
+              { role: "user", content: userPrompt },
+            ],
+          }),
+          signal: AbortSignal.timeout(timeoutMs),
+        }
+      );
 
       if (res.ok) {
         const payload = await res.json();
         const raw = payload.choices?.[0]?.message?.content || "{}";
-        return { data: JSON.parse(raw), model };
+        const parsed = JSON.parse(cleanJsonString(raw));
+        return { data: parsed, model };
       }
       lastErr = await res.text();
     } catch (e: any) {
@@ -84,11 +101,39 @@ async function runAgentLLM(
   throw new Error(`Agent LLM failed: ${lastErr}`);
 }
 
+function normalizeStrategyArtifacts(strategy: any) {
+  if (!strategy || typeof strategy !== "object") return strategy;
+
+  if (
+    typeof strategy.generated_json_ld === "object" &&
+    strategy.generated_json_ld !== null
+  ) {
+    strategy.generated_json_ld = JSON.stringify(
+      strategy.generated_json_ld,
+      null,
+      2
+    );
+  } else if (typeof strategy.generated_json_ld !== "string") {
+    strategy.generated_json_ld = "";
+  }
+
+  if (typeof strategy.generated_llms_txt !== "string") {
+    strategy.generated_llms_txt = "";
+  }
+
+  if (typeof strategy.generated_robots_txt !== "string") {
+    strategy.generated_robots_txt = "";
+  }
+
+  return strategy;
+}
+
 async function forensicCrawlPage(pageUrl: string, originHostname: string) {
   const start = Date.now();
   let html = "";
   let status_code = 200;
   let headersObj: Record<string, string> = {};
+  let isMarkdownFallback = false;
 
   try {
     const res = await safeFetch(pageUrl, {
@@ -96,7 +141,7 @@ async function forensicCrawlPage(pageUrl: string, originHostname: string) {
         "User-Agent":
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
       },
-      signal: AbortSignal.timeout(8500),
+      signal: AbortSignal.timeout(8000),
     });
     status_code = res.status;
     res.headers.forEach((v, k) => {
@@ -106,60 +151,99 @@ async function forensicCrawlPage(pageUrl: string, originHostname: string) {
   } catch {
     await assertSafePublicUrl(pageUrl);
     const jina = await fetch(`https://r.jina.ai/${pageUrl}`, {
-      signal: AbortSignal.timeout(8500),
+      signal: AbortSignal.timeout(8000),
     });
+    status_code = jina.status;
     html = await jina.text();
+    isMarkdownFallback = true;
   }
 
   const latency_ms = Date.now() - start;
   const htmlSizeKb = Math.round(Buffer.byteLength(html, "utf8") / 1024);
 
-  const title = (html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || "")
-    .replace(/\s+/g, " ")
-    .trim();
+  const title = isMarkdownFallback
+    ? (html.match(/^Title:\s*(.+)$/m)?.[1] || "").trim()
+    : (html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || "")
+        .replace(/\s+/g, " ")
+        .trim();
 
-  const meta_description = (
-    html.match(/<meta[^>]*name=["']description["'][^>]*content=["']([^"']*)["']/i)?.[1] ||
-    html.match(/<meta[^>]*content=["']([^"']*)["'][^>]*name=["']description["']/i)?.[1] ||
-    ""
-  ).trim();
+  const meta_description = isMarkdownFallback
+    ? ""
+    : (
+        html.match(
+          /<meta[^>]*name=["']description["'][^>]*content=["']([^"']*)["']/i
+        )?.[1] ||
+        html.match(
+          /<meta[^>]*content=["']([^"']*)["'][^>]*name=["']description["']/i
+        )?.[1] ||
+        ""
+      ).trim();
 
-  const canonical = (
-    html.match(/<link[^>]*rel=["']canonical["'][^>]*href=["']([^"']*)["']/i)?.[1] || ""
-  ).trim();
+  const canonical = isMarkdownFallback
+    ? ""
+    : (
+        html.match(
+          /<link[^>]*rel=["']canonical["'][^>]*href=["']([^"']*)["']/i
+        )?.[1] || ""
+      ).trim();
 
-  const h1Matches = [...html.matchAll(/<h1[^>]*>([\s\S]*?)<\/h1>/gi)].map((m) =>
-    m[1].replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim()
-  );
-  const h2Matches = [...html.matchAll(/<h2[^>]*>([\s\S]*?)<\/h2>/gi)].map((m) =>
-    m[1].replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim()
-  );
-  const h3Count = (html.match(/<h3\b/gi) || []).length;
+  const h1Matches = isMarkdownFallback
+    ? [...html.matchAll(/^#\s+(.+)$/gm)].map((m) => m[1].trim())
+    : [...html.matchAll(/<h1[^>]*>([\s\S]*?)<\/h1>/gi)].map((m) =>
+        m[1].replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim()
+      );
 
-  const imgTags = [...html.matchAll(/<img\b[^>]*>/gi)].map((m) => m[0]);
-  const imgsMissingAlt = imgTags.filter((tag) => !/\balt=["'][^"']+["']/i.test(tag)).length;
+  const h2Matches = isMarkdownFallback
+    ? [...html.matchAll(/^##\s+(.+)$/gm)].map((m) => m[1].trim())
+    : [...html.matchAll(/<h2[^>]*>([\s\S]*?)<\/h2>/gi)].map((m) =>
+        m[1].replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim()
+      );
+
+  const h3Count = isMarkdownFallback
+    ? (html.match(/^###\s+/gm) || []).length
+    : (html.match(/<h3\b/gi) || []).length;
+
+  const imgTags = isMarkdownFallback
+    ? []
+    : [...html.matchAll(/<img\b[^>]*>/gi)].map((m) => m[0]);
+
+  const imgsMissingAlt = imgTags.filter(
+    (tag) => !/\balt=["'][^"']+["']/i.test(tag)
+  ).length;
+
   const imgsMissingDimensions = imgTags.filter(
     (tag) => !/\bwidth=/i.test(tag) || !/\bheight=/i.test(tag)
   ).length;
 
-  const allAnchors = [...html.matchAll(/<a\b([^>]*)>/gi)];
+  const allAnchors = isMarkdownFallback
+    ? []
+    : [...html.matchAll(/<a\b([^>]*)>/gi)];
+
   const deadHashLinks = allAnchors.filter((a) =>
     /\bhref=["'](#|\s*|javascript:void\(0\))["']/i.test(a[1])
   ).length;
-  const emptyAnchorText = [...html.matchAll(/<a\b[^>]*>([\s\S]*?)<\/a>/gi)].filter((a) => {
-    const inner = a[1].replace(/<[^>]+>/g, "").trim();
-    return !inner && !/aria-label=/i.test(a[0]);
-  }).length;
 
-  const blockingScripts = [...html.matchAll(/<script\b[^>]*src=[^>]*>/gi)].filter(
-    (s) => !/\b(defer|async|type=["']module["'])/i.test(s[0])
-  ).length;
+  const emptyAnchorText = isMarkdownFallback
+    ? 0
+    : [...html.matchAll(/<a\b[^>]*>([\s\S]*?)<\/a>/gi)].filter((a) => {
+        const inner = a[1].replace(/<[^>]+>/g, "").trim();
+        return !inner && !/aria-label=/i.test(a[0]);
+      }).length;
 
-  const mixedContentCount = pageUrl.startsWith("https://")
-    ? (html.match(/\b(src|href)=["']http:\/\//gi) || []).length
-    : 0;
+  const blockingScripts = isMarkdownFallback
+    ? 0
+    : [...html.matchAll(/<script\b[^>]*src=[^>]*>/gi)].filter(
+        (s) => !/\b(defer|async|type=["']module["'])/i.test(s[0])
+      ).length;
 
-  const idMatches = [...html.matchAll(/\bid=["']([^"']+)["']/gi)].map((m) => m[1]);
+  const mixedContentCount =
+    !isMarkdownFallback && pageUrl.startsWith("https://")
+      ? (html.match(/\b(src|href)=["']http:\/\//gi) || []).length
+      : 0;
+
+  const idMatches = isMarkdownFallback
+    ? []
+    : [...html.matchAll(/\bid=["']([^"']+)["']/gi)].map((m) => m[1]);
   const seenIds = new Set<string>();
   let duplicateIdCount = 0;
   for (const id of idMatches) {
@@ -167,8 +251,13 @@ async function forensicCrawlPage(pageUrl: string, originHostname: string) {
     else seenIds.add(id);
   }
 
-  const hasViewport = /<meta[^>]*name=["']viewport["']/i.test(html);
-  const inlineStyleCount = (html.match(/\bstyle=["'][^"']+["']/gi) || []).length;
+  const hasViewport = isMarkdownFallback
+    ? true
+    : /<meta[^>]*name=["']viewport["']/i.test(html);
+
+  const inlineStyleCount = isMarkdownFallback
+    ? 0
+    : (html.match(/\bstyle=["'][^"']+["']/gi) || []).length;
 
   const detectedBugs: Array<{
     type: string;
@@ -177,11 +266,12 @@ async function forensicCrawlPage(pageUrl: string, originHostname: string) {
     fix: string;
   }> = [];
 
-  if (!hasViewport) {
+  if (!isMarkdownFallback && !hasViewport) {
     detectedBugs.push({
       type: "Responsive Layout Bug",
       severity: "Critical",
-      detail: "Missing <meta name='viewport'> tag — mobile screens will zoom out and break layout.",
+      detail:
+        "Missing <meta name='viewport'> tag — mobile screens will zoom out and break layout.",
       fix: "Add <meta name='viewport' content='width=device-width, initial-scale=1'> inside <head>.",
     });
   }
@@ -233,7 +323,7 @@ async function forensicCrawlPage(pageUrl: string, originHostname: string) {
       fix: "Ensure every id='...' attribute on the page is unique.",
     });
   }
-  if (htmlSizeKb > 350) {
+  if (!isMarkdownFallback && htmlSizeKb > 350) {
     detectedBugs.push({
       type: "Heavy DOM Payload Warning",
       severity: "Medium",
@@ -242,14 +332,17 @@ async function forensicCrawlPage(pageUrl: string, originHostname: string) {
     });
   }
 
-  const anchorTags = [...html.matchAll(/<a\b[^>]*href=["']([^"'#][^"']*)["'][^>]*>/gi)];
+  const anchorTags = isMarkdownFallback
+    ? []
+    : [...html.matchAll(/<a\b[^>]*href=["']([^"'#][^"']*)["'][^>]*>/gi)];
+
   const internalUrls = new Set<string>();
   let internalLinks = 0;
   let externalLinks = 0;
   let nofollowLinks = 0;
-  let hasPrivacyLink = false;
-  let hasContactLink = false;
-  let hasAboutLink = false;
+  let hasPrivacyLink = /privacy/i.test(html);
+  let hasContactLink = /contact/i.test(html);
+  let hasAboutLink = /about/i.test(html);
 
   for (const a of anchorTags) {
     const fullTag = a[0];
@@ -276,9 +369,13 @@ async function forensicCrawlPage(pageUrl: string, originHostname: string) {
     }
   }
 
-  const jsonLdScripts = [
-    ...html.matchAll(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi),
-  ];
+  const jsonLdScripts = isMarkdownFallback
+    ? []
+    : [
+        ...html.matchAll(
+          /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi
+        ),
+      ];
   const schemas: string[] = [];
   let validJsonLdCount = 0;
   for (const s of jsonLdScripts) {
@@ -290,10 +387,14 @@ async function forensicCrawlPage(pageUrl: string, originHostname: string) {
     matches.forEach((tm) => schemas.push(tm[1]));
   }
 
-  const textOnly = html
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<[^>]+>/g, " ")
+  const textOnly = (
+    isMarkdownFallback
+      ? html
+      : html
+          .replace(/<script[\s\S]*?<\/script>/gi, " ")
+          .replace(/<style[\s\S]*?<\/style>/gi, " ")
+          .replace(/<[^>]+>/g, " ")
+  )
     .replace(/\s+/g, " ")
     .trim();
 
@@ -305,8 +406,12 @@ async function forensicCrawlPage(pageUrl: string, originHostname: string) {
   ).length;
 
   const issues = [
-    ...(!title ? ["Missing <title> tag"] : title.length > 65 ? [`Title long (${title.length} chars)`] : []),
-    ...(!meta_description
+    ...(!title
+      ? ["Missing <title> tag"]
+      : title.length > 65
+      ? [`Title long (${title.length} chars)`]
+      : []),
+    ...(!isMarkdownFallback && !meta_description
       ? ["Missing meta description"]
       : meta_description.length > 165
       ? [`Meta description long (${meta_description.length} chars)`]
@@ -316,9 +421,13 @@ async function forensicCrawlPage(pageUrl: string, originHostname: string) {
       : h1Matches.length > 1
       ? [`Multiple H1s (${h1Matches.length})`]
       : []),
-    ...(!canonical ? ["Missing canonical tag"] : []),
-    ...(imgsMissingAlt > 0 ? [`${imgsMissingAlt}/${imgTags.length} images missing alt`] : []),
-    ...(schemas.length === 0 ? ["No JSON-LD schema"] : []),
+    ...(!isMarkdownFallback && !canonical ? ["Missing canonical tag"] : []),
+    ...(imgsMissingAlt > 0
+      ? [`${imgsMissingAlt}/${imgTags.length} images missing alt`]
+      : []),
+    ...(!isMarkdownFallback && schemas.length === 0
+      ? ["No JSON-LD schema"]
+      : []),
   ];
 
   return {
@@ -326,6 +435,7 @@ async function forensicCrawlPage(pageUrl: string, originHostname: string) {
     status_code,
     latency_ms,
     html_size_kb: htmlSizeKb,
+    is_markdown_fallback: isMarkdownFallback,
     title,
     meta_description,
     canonical,
@@ -358,7 +468,8 @@ async function forensicCrawlPage(pageUrl: string, originHostname: string) {
       has_og_tags: /<meta[^>]*property=["']og:title["']/i.test(html),
       has_twitter_card: /<meta[^>]*name=["']twitter:card["']/i.test(html),
       has_viewport: hasViewport,
-      html_lang: (html.match(/<html[^>]*lang=["']([^"']+)["']/i) || [])[1] || "missing",
+      html_lang:
+        (html.match(/<html[^>]*lang=["']([^"']+)["']/i) || [])[1] || "missing",
     },
     issues,
     headersObj,
@@ -373,9 +484,15 @@ async function crawlSiteSummary(rawUrl: string) {
 
   const [homeRes, robotsRes, llmsRes, sitemapRes] = await Promise.allSettled([
     forensicCrawlPage(url, safeParsed.hostname),
-    safeFetch(`${safeParsed.origin}/robots.txt`, { signal: AbortSignal.timeout(4000) }),
-    safeFetch(`${safeParsed.origin}/llms.txt`, { signal: AbortSignal.timeout(4000) }),
-    safeFetch(`${safeParsed.origin}/sitemap.xml`, { signal: AbortSignal.timeout(4000) }),
+    safeFetch(`${safeParsed.origin}/robots.txt`, {
+      signal: AbortSignal.timeout(4000),
+    }),
+    safeFetch(`${safeParsed.origin}/llms.txt`, {
+      signal: AbortSignal.timeout(4000),
+    }),
+    safeFetch(`${safeParsed.origin}/sitemap.xml`, {
+      signal: AbortSignal.timeout(4000),
+    }),
   ]);
 
   if (homeRes.status !== "fulfilled") {
@@ -384,8 +501,11 @@ async function crawlSiteSummary(rawUrl: string) {
   const home = homeRes.value;
 
   const robotsRaw =
-    robotsRes.status === "fulfilled" && robotsRes.value.ok ? await robotsRes.value.text() : "";
-  const has_robots_txt = Boolean(robotsRaw) && !robotsRaw.toLowerCase().includes("<html");
+    robotsRes.status === "fulfilled" && robotsRes.value.ok
+      ? await robotsRes.value.text()
+      : "";
+  const has_robots_txt =
+    Boolean(robotsRaw) && !robotsRaw.toLowerCase().includes("<html");
   const bot_policy = parseRobotsDirectives(has_robots_txt ? robotsRaw : "");
 
   const has_llms_txt =
@@ -411,10 +531,16 @@ async function crawlSiteSummary(rawUrl: string) {
 
 export async function POST(req: NextRequest) {
   const session = await getCurrentSession();
-  const rl = checkRateLimit(`audit:${getClientIdentifier(req, session?.userId)}`, 8, 60_000);
+  const rl = checkRateLimit(
+    `audit:${getClientIdentifier(req, session?.userId)}`,
+    8,
+    60_000
+  );
   if (!rl.allowed) {
     return new Response(
-      JSON.stringify({ error: `Audit rate limit exceeded. Retry in ${rl.resetInSeconds}s.` }),
+      JSON.stringify({
+        error: `Audit rate limit exceeded. Retry in ${rl.resetInSeconds}s.`,
+      }),
       { status: 429, headers: { "Content-Type": "application/json" } }
     );
   }
@@ -428,30 +554,55 @@ export async function POST(req: NextRequest) {
     }
   } catch (validationErr: any) {
     return new Response(
-      JSON.stringify({ error: validationErr.message || "Invalid or blocked target URL." }),
+      JSON.stringify({
+        error: validationErr.message || "Invalid or blocked target URL.",
+      }),
       { status: 400, headers: { "Content-Type": "application/json" } }
     );
   }
 
   const encoder = new TextEncoder();
   const { target_url, target_niche, competitor_url } = validatedBody;
+  const executionStart = Date.now();
 
   const stream = new ReadableStream({
     async start(controller) {
+      let streamClosed = false;
+
       const send = (obj: any) => {
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));
+        if (streamClosed || req.signal.aborted) return;
+        try {
+          controller.enqueue(
+            encoder.encode(`data: ${JSON.stringify(obj)}\n\n`)
+          );
+        } catch {
+          streamClosed = true;
+        }
+      };
+
+      const closeStream = () => {
+        if (streamClosed) return;
+        streamClosed = true;
+        try {
+          controller.close();
+        } catch {}
       };
 
       try {
         const apiKey = process.env.GROQ_API_KEY;
         if (!apiKey) {
-          throw new Error("GROQ_API_KEY is missing in Server Environment Variables.");
+          throw new Error(
+            "GROQ_API_KEY is missing in Server Environment Variables."
+          );
         }
 
         const logs: string[] = [];
         const activeModels = await getActiveGroqModels(apiKey);
 
-        send({ type: "start", message: "Booting SearchPulse Phase 4 Deterministic Swarm" });
+        send({
+          type: "start",
+          message: "Booting SearchPulse Phase 4 Deterministic Swarm",
+        });
 
         logs.push(
           `[Swarm 01 · Forensic Crawler] Probing ${target_url}${
@@ -460,27 +611,31 @@ export async function POST(req: NextRequest) {
         );
         send({ type: "progress", node: "recon", logs });
 
-        const normalizedTarget = target_url.startsWith("http") ? target_url : `https://${target_url}`;
+        const normalizedTarget = target_url.startsWith("http")
+          ? target_url
+          : `https://${target_url}`;
 
-        const [targetBundleRes, compBundleRes, lhRes] = await Promise.allSettled([
-          crawlSiteSummary(normalizedTarget),
-          competitor_url && competitor_url.trim()
-            ? crawlSiteSummary(competitor_url.trim())
-            : Promise.resolve(null),
-          fetch(
-            `https://www.googleapis.com/pagespeedonline/v5/runPagespeed?url=${encodeURIComponent(
-              normalizedTarget
-            )}&strategy=mobile&category=PERFORMANCE&category=SEO&category=ACCESSIBILITY&category=BEST_PRACTICES`,
-            { signal: AbortSignal.timeout(14000) }
-          ),
-        ]);
+        const [targetBundleRes, compBundleRes, lhRes] =
+          await Promise.allSettled([
+            crawlSiteSummary(normalizedTarget),
+            competitor_url && competitor_url.trim()
+              ? crawlSiteSummary(competitor_url.trim())
+              : Promise.resolve(null),
+            fetch(
+              `https://www.googleapis.com/pagespeedonline/v5/runPagespeed?url=${encodeURIComponent(
+                normalizedTarget
+              )}&strategy=mobile&category=PERFORMANCE&category=SEO&category=ACCESSIBILITY&category=BEST_PRACTICES`,
+              { signal: AbortSignal.timeout(12000) }
+            ),
+          ]);
 
         if (targetBundleRes.status !== "fulfilled" || !targetBundleRes.value) {
           throw new Error("Target domain unreachable during swarm crawl.");
         }
 
         const targetBundle = targetBundleRes.value;
-        const compBundle = compBundleRes.status === "fulfilled" ? compBundleRes.value : null;
+        const compBundle =
+          compBundleRes.status === "fulfilled" ? compBundleRes.value : null;
 
         const subUrls = targetBundle.home.discoveredInternalUrls
           .filter(
@@ -498,7 +653,10 @@ export async function POST(req: NextRequest) {
         const broken_links: Array<{ url: string; status: number }> = [];
         subCrawls.forEach((res, idx) => {
           if (res.status === "fulfilled" && res.value.status_code >= 400) {
-            broken_links.push({ url: subUrls[idx], status: res.value.status_code });
+            broken_links.push({
+              url: subUrls[idx],
+              status: res.value.status_code,
+            });
           } else if (res.status === "rejected") {
             broken_links.push({ url: subUrls[idx], status: 0 });
           }
@@ -519,7 +677,9 @@ export async function POST(req: NextRequest) {
         const crawled_pages = [
           targetBundle.home,
           ...subCrawls
-            .filter((r): r is PromiseFulfilledResult<any> => r.status === "fulfilled")
+            .filter(
+              (r): r is PromiseFulfilledResult<any> => r.status === "fulfilled"
+            )
             .map((r) => r.value),
         ].map(({ headersObj, discoveredInternalUrls, excerpt, ...clean }) => clean);
 
@@ -534,7 +694,9 @@ export async function POST(req: NextRequest) {
               performance: Math.round((cats.performance?.score || 0) * 100),
               seo: Math.round((cats.seo?.score || 0) * 100),
               accessibility: Math.round((cats.accessibility?.score || 0) * 100),
-              best_practices: Math.round((cats["best-practices"]?.score || 0) * 100),
+              best_practices: Math.round(
+                (cats["best-practices"]?.score || 0) * 100
+              ),
               fcp: audits["first-contentful-paint"]?.displayValue || "N/A",
               lcp: audits["largest-contentful-paint"]?.displayValue || "N/A",
               cls: audits["cumulative-layout-shift"]?.displayValue || "N/A",
@@ -581,7 +743,8 @@ export async function POST(req: NextRequest) {
             word_count: targetBundle.home.word_count,
             total_images: targetBundle.home.total_images,
             images_missing_alt: targetBundle.home.images_missing_alt,
-            images_missing_dimensions: targetBundle.home.images_missing_dimensions,
+            images_missing_dimensions:
+              targetBundle.home.images_missing_dimensions,
             dead_hash_links: targetBundle.home.dead_hash_links,
             empty_anchor_text: targetBundle.home.empty_anchor_text,
             blocking_scripts: targetBundle.home.blocking_scripts,
@@ -602,8 +765,12 @@ export async function POST(req: NextRequest) {
             latency_ms: targetBundle.home.latency_ms,
             security_headers: {
               https: targetBundle.url.startsWith("https://"),
-              hsts: Boolean(targetBundle.home.headersObj["strict-transport-security"]),
-              csp: Boolean(targetBundle.home.headersObj["content-security-policy"]),
+              hsts: Boolean(
+                targetBundle.home.headersObj["strict-transport-security"]
+              ),
+              csp: Boolean(
+                targetBundle.home.headersObj["content-security-policy"]
+              ),
               x_frame: Boolean(targetBundle.home.headersObj["x-frame-options"]),
             },
           },
@@ -619,7 +786,6 @@ export async function POST(req: NextRequest) {
           excerpt: targetBundle.home.excerpt,
         };
 
-        // Compute deterministic weighted scores before LLM narrative synthesis
         const deterministic = computeDeterministicScores(scraped);
 
         logs.push(
@@ -679,7 +845,6 @@ Return JSON:
           ),
         ]);
 
-        // Merge deterministic numeric scores with LLM narrative findings
         const mergedAuditReport = {
           ...auditorRes.data,
           seo_score: deterministic.seo_score,
@@ -738,6 +903,7 @@ Return JSON:
           "You are Swarm Agent 04 (Principal Growth & Technical Schema Architect). Produce deeply tailored, copy-ready artifacts. Return ONLY JSON.",
           strategyPromptBase
         );
+        strategyRes.data = normalizeStrategyArtifacts(strategyRes.data);
 
         logs.push(
           `[Swarm 05 · Autonomous Critic Gate] Auditing artifacts, bug resolutions & telemetry alignment...`
@@ -760,11 +926,18 @@ Return JSON:
   "needs_revision": false,
   "revision_instruction": "string",
   "critique_feedback": "2-sentence rigorous verification verdict."
-}`
+}`,
+          0.1,
+          8000
         );
 
         let revisionCount = 1;
-        if (criticRes.data.needs_revision || (criticRes.data.quality_score ?? 90) < 82) {
+        const elapsedMs = Date.now() - executionStart;
+        const needsRevision =
+          criticRes.data.needs_revision ||
+          (criticRes.data.quality_score ?? 90) < 82;
+
+        if (needsRevision && elapsedMs < 43000) {
           revisionCount = 2;
           logs.push(
             `[Swarm 05 -> 04 Self-Correction Loop] Critic requested refinement (${criticRes.data.revision_instruction}). Re-synthesizing...`
@@ -775,9 +948,16 @@ Return JSON:
             apiKey,
             activeModels,
             "You are Swarm Agent 04 executing a Critic-mandated Revision Pass. Make artifacts hyper-specific and complete. Return ONLY JSON.",
-            `${strategyPromptBase}\n\nCRITIC MANDATE: ${criticRes.data.revision_instruction}`
+            `${strategyPromptBase}\n\nCRITIC MANDATE: ${criticRes.data.revision_instruction}`,
+            0.15,
+            9000
           );
+          strategyRes.data = normalizeStrategyArtifacts(strategyRes.data);
           send({ type: "progress", node: "critic", logs });
+        } else if (needsRevision) {
+          logs.push(
+            `[Swarm 05 · Time-Budget Guard] Skipping secondary revision pass to guarantee stream delivery within 60s limit.`
+          );
         }
 
         logs.push(
@@ -791,7 +971,8 @@ Return JSON:
           visibility_report: visibilityRes.data,
           strategy_report: strategyRes.data,
           critique_feedback:
-            criticRes.data.critique_feedback || "Approved by Apex Autonomous Critic Gate.",
+            criticRes.data.critique_feedback ||
+            "Approved by Apex Autonomous Critic Gate.",
           quality_score: criticRes.data.quality_score ?? 92,
           revision_count: revisionCount,
           is_approved: true,
@@ -813,9 +994,12 @@ Return JSON:
           result: finalResult,
         });
       } catch (err: any) {
-        send({ type: "error", message: err.message || "Apex Swarm execution error" });
+        send({
+          type: "error",
+          message: err.message || "Apex Swarm execution error",
+        });
       } finally {
-        controller.close();
+        closeStream();
       }
     },
   });
