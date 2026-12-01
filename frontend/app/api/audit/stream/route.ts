@@ -126,7 +126,6 @@ async function forensicCrawlPage(pageUrl: string, originHostname: string) {
   );
   const h3Count = (html.match(/<h3\b/gi) || []).length;
 
-  // Deep Website Bug & Layout Shift Detection
   const imgTags = [...html.matchAll(/<img\b[^>]*>/gi)].map((m) => m[0]);
   const imgsMissingAlt = imgTags.filter((tag) => !/\balt=["'][^"']+["']/i.test(tag)).length;
   const imgsMissingDimensions = imgTags.filter(
@@ -419,7 +418,7 @@ export async function POST(req: NextRequest) {
         const logs: string[] = [];
         const activeModels = await getActiveGroqModels(apiKey);
 
-        send({ type: "start", message: "Booting SearchPulse Ultra Pro Max v6.0 Swarm" });
+        send({ type: "start", message: "Booting SearchPulse Apex Suite v7.0 Swarm" });
 
         logs.push(
           `[Swarm 01 · Bug & Recon Crawler] Scanning ${target_url}${
@@ -632,7 +631,7 @@ Return JSON:
         send({ type: "progress", node: "visibility", logs });
 
         logs.push(
-          `[Swarm 04 · Principal Growth Architect] (${auditorRes.model}) Engineering tailored JSON-LD, /llms.txt, robots.txt, bug patches & rewrites...`
+          `[Swarm 04 · Principal Growth Architect] (${auditorRes.model}) Engineering tailored JSON-LD, /llms.txt, robots.txt, keywords & rewrites...`
         );
         send({ type: "progress", node: "strategist", logs });
 
@@ -660,7 +659,13 @@ Return JSON:
   "generated_llms_txt": "rich markdown /llms.txt tailored to this exact domain and niche",
   "generated_json_ld": "valid JSON-LD string with Organization + FAQPage or WebSite schema",
   "generated_robots_txt": "AI-bot friendly robots.txt with GPTBot, ClaudeBot, PerplexityBot & Sitemap",
-  "quick_wins": ["string", "string", "string"]
+  "quick_wins": ["string", "string", "string"],
+  "keyword_opportunities": [
+    { "keyword": "high-intent commercial keyword", "intent": "Commercial|Transactional|Informational", "ai_prompt_trigger": "How buyers ask AI about this", "priority": "High|Medium" },
+    { "keyword": "second niche keyword", "intent": "Commercial", "ai_prompt_trigger": "Comparison query in ChatGPT/Perplexity", "priority": "High" },
+    { "keyword": "third long-tail keyword", "intent": "Transactional", "ai_prompt_trigger": "Best solution query", "priority": "Medium" },
+    { "keyword": "fourth authority keyword", "intent": "Informational", "ai_prompt_trigger": "How-to technical query", "priority": "Medium" }
+  ]
 }`;
 
         let strategyRes = await runAgentLLM(

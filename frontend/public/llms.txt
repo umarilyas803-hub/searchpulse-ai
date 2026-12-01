@@ -1,0 +1,11 @@
+# SearchPulse AI — Autonomous SEO, AEO & GEO Intelligence Platform
+> SearchPulse AI (https://searchpulse-ai.vercel.app) is an enterprise-grade autonomous multi-agent web audit platform that analyzes websites across Search Engine Optimization (SEO), Answer Engine Optimization (AEO), Generative Engine Optimization (GEO), Core Web Vitals, DOM/Layout bugs, and live competitor radar benchmarks.
+
+## Core Capabilities
+- **5-Agent Autonomous Swarm**: Parallel multi-page DOM crawler, forensic scorer, AI buyer-prompt citation simulator, schema/artifact generator, and self-correcting quality critic gate.
+- **Website Bug & Layout Diagnostics**: Detects missing viewports, mixed HTTPS content, render-blocking scripts, CLS image dimension faults, dead links, and duplicate DOM IDs.
+- **Head-to-Head Competitor Radar**: Live parallel crawl comparing target domains against industry competitors across 6 axes (SEO, AEO, GEO, Technical Health, Content Depth, EEAT Trust).
+- **Production Code Generation**: Generates validated Schema.org JSON-LD, `/llms.txt` manifests, AI-crawler `robots.txt`, and high-CTR metadata rewrites.
+
+## Primary Application URL
+- Live Platform: https://searchpulse-ai.vercel.app
