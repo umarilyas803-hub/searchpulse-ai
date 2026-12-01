@@ -1,4 +1,9 @@
 import { NextRequest } from "next/server";
+import { assertSafePublicUrl, safeFetch } from "../../../../lib/security/ssrf";
+import { checkRateLimit, getClientIdentifier } from "../../../../lib/security/rate-limit";
+import { validateAuditPayload } from "../../../../lib/security/validation";
+import { getCurrentSession } from "../../../../lib/auth/session";
+import { saveCrawlForOrg } from "../../../../lib/db/store";
 
 export const maxDuration = 60;
 
@@ -82,7 +87,7 @@ async function forensicCrawlPage(pageUrl: string, originHostname: string) {
   let headersObj: Record<string, string> = {};
 
   try {
-    const res = await fetch(pageUrl, {
+    const res = await safeFetch(pageUrl, {
       headers: {
         "User-Agent":
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
@@ -95,6 +100,7 @@ async function forensicCrawlPage(pageUrl: string, originHostname: string) {
     });
     html = await res.text();
   } catch {
+    await assertSafePublicUrl(pageUrl);
     const jina = await fetch(`https://r.jina.ai/${pageUrl}`, {
       signal: AbortSignal.timeout(8500),
     });
@@ -358,14 +364,14 @@ async function forensicCrawlPage(pageUrl: string, originHostname: string) {
 }
 
 async function crawlSiteSummary(rawUrl: string) {
-  const url = rawUrl.startsWith("http") ? rawUrl : `https://${rawUrl}`;
-  const parsed = new URL(url);
+  const safeParsed = await assertSafePublicUrl(rawUrl);
+  const url = safeParsed.toString();
 
   const [homeRes, robotsRes, llmsRes, sitemapRes] = await Promise.allSettled([
-    forensicCrawlPage(url, parsed.hostname),
-    fetch(`${parsed.origin}/robots.txt`, { signal: AbortSignal.timeout(4000) }),
-    fetch(`${parsed.origin}/llms.txt`, { signal: AbortSignal.timeout(4000) }),
-    fetch(`${parsed.origin}/sitemap.xml`, { signal: AbortSignal.timeout(4000) }),
+    forensicCrawlPage(url, safeParsed.hostname),
+    safeFetch(`${safeParsed.origin}/robots.txt`, { signal: AbortSignal.timeout(4000) }),
+    safeFetch(`${safeParsed.origin}/llms.txt`, { signal: AbortSignal.timeout(4000) }),
+    safeFetch(`${safeParsed.origin}/sitemap.xml`, { signal: AbortSignal.timeout(4000) }),
   ]);
 
   if (homeRes.status !== "fulfilled") {
@@ -390,7 +396,7 @@ async function crawlSiteSummary(rawUrl: string) {
 
   return {
     url,
-    domain: parsed.hostname,
+    domain: safeParsed.hostname,
     home,
     has_robots_txt,
     has_llms_txt,
@@ -399,9 +405,31 @@ async function crawlSiteSummary(rawUrl: string) {
 }
 
 export async function POST(req: NextRequest) {
+  const session = await getCurrentSession();
+  const rl = checkRateLimit(`audit:${getClientIdentifier(req, session?.userId)}`, 8, 60_000);
+  if (!rl.allowed) {
+    return new Response(
+      JSON.stringify({ error: `Audit rate limit exceeded. Retry in ${rl.resetInSeconds}s.` }),
+      { status: 429, headers: { "Content-Type": "application/json" } }
+    );
+  }
+
+  let validatedBody: ReturnType<typeof validateAuditPayload>;
+  try {
+    validatedBody = validateAuditPayload(await req.json());
+    await assertSafePublicUrl(validatedBody.target_url);
+    if (validatedBody.competitor_url) {
+      await assertSafePublicUrl(validatedBody.competitor_url);
+    }
+  } catch (validationErr: any) {
+    return new Response(
+      JSON.stringify({ error: validationErr.message || "Invalid or blocked target URL." }),
+      { status: 400, headers: { "Content-Type": "application/json" } }
+    );
+  }
+
   const encoder = new TextEncoder();
-  const body = await req.json();
-  const { target_url, target_niche, competitor_url } = body;
+  const { target_url, target_niche, competitor_url } = validatedBody;
 
   const stream = new ReadableStream({
     async start(controller) {
@@ -720,21 +748,33 @@ Return JSON:
           `[Apex Orchestrator] Swarm complete (Quality: ${criticRes.data.quality_score ?? 92}/100 · Bugs Found: ${scraped.detected_bugs.length} · Passes: ${revisionCount}).`
         );
 
+        const finalResult = {
+          target_url: scraped.target_url,
+          scraped_data: scraped,
+          audit_report: auditorRes.data,
+          visibility_report: visibilityRes.data,
+          strategy_report: strategyRes.data,
+          critique_feedback:
+            criticRes.data.critique_feedback || "Approved by Apex Autonomous Critic Gate.",
+          quality_score: criticRes.data.quality_score ?? 92,
+          revision_count: revisionCount,
+          is_approved: true,
+          logs,
+        };
+
+        if (session) {
+          try {
+            saveCrawlForOrg({
+              organizationId: session.organizationId,
+              projectId: validatedBody.project_id,
+              result: finalResult,
+            });
+          } catch {}
+        }
+
         send({
           type: "complete",
-          result: {
-            target_url: scraped.target_url,
-            scraped_data: scraped,
-            audit_report: auditorRes.data,
-            visibility_report: visibilityRes.data,
-            strategy_report: strategyRes.data,
-            critique_feedback:
-              criticRes.data.critique_feedback || "Approved by Apex Autonomous Critic Gate.",
-            quality_score: criticRes.data.quality_score ?? 92,
-            revision_count: revisionCount,
-            is_approved: true,
-            logs,
-          },
+          result: finalResult,
         });
       } catch (err: any) {
         send({ type: "error", message: err.message || "Apex Swarm execution error" });

@@ -1,26 +1,34 @@
 import { NextRequest, NextResponse } from "next/server";
+import { checkRateLimit, getClientIdentifier } from "../../../lib/security/rate-limit";
+import { sanitizeText } from "../../../lib/security/validation";
+import { getCurrentSession } from "../../../lib/auth/session";
 
 export async function POST(req: NextRequest) {
+  const session = await getCurrentSession();
+  const rl = checkRateLimit(`copilot:${getClientIdentifier(req, session?.userId)}`, 20, 60_000);
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { error: `Rate limit reached. Try again in ${rl.resetInSeconds}s.` },
+      { status: 429 }
+    );
+  }
+
   try {
-    const apiKey = process.env.GROQ_API_KEY;
-    if (!apiKey) {
-      return NextResponse.json({ error: "GROQ_API_KEY missing" }, { status: 500 });
+    const body = await req.json();
+    const question = sanitizeText(body?.question, 800);
+    if (!question) {
+      return NextResponse.json({ error: "Question is required." }, { status: 400 });
     }
 
-    const { question, auditContext } = await req.json();
+    const apiKey = process.env.GROQ_API_KEY;
+    if (!apiKey) {
+      return NextResponse.json(
+        { error: "GROQ_API_KEY is not configured on the server." },
+        { status: 500 }
+      );
+    }
 
-    const modelsRes = await fetch("https://api.groq.com/openai/v1/models", {
-      headers: { Authorization: `Bearer ${apiKey}` },
-    });
-    const modelsJson = modelsRes.ok ? await modelsRes.json() : { data: [] };
-    const available: string[] = (modelsJson.data || []).map((m: any) => m.id);
-    const preferred = [
-      "openai/gpt-oss-120b",
-      "meta-llama/llama-4-scout-17b-16e-instruct",
-      "qwen/qwen3-32b",
-      "llama-3.1-8b-instant",
-    ];
-    const model = preferred.find((p) => available.includes(p)) || "llama-3.1-8b-instant";
+    const boundedContext = JSON.stringify(body?.auditContext || {}).slice(0, 8000);
 
     const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
       method: "POST",
@@ -29,26 +37,35 @@ export async function POST(req: NextRequest) {
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        model,
+        model: "llama-3.3-70b-versatile",
         temperature: 0.25,
         messages: [
           {
             role: "system",
             content:
-              "You are SearchPulse Ultra Co-Pilot, an elite principal SEO/AEO/GEO engineer and web bug fixer. Answer concisely with exact code snippets, metrics, and actionable steps grounded in the provided audit context.",
+              "You are SearchPulse Apex Co-Pilot, a principal SEO, AEO, GEO, and web engineering advisor. Ground your answers strictly in the provided audit telemetry. Never fabricate traffic or ranking guarantees.",
           },
           {
             role: "user",
-            content: `Audit Context:\n${JSON.stringify(auditContext).slice(0, 7000)}\n\nUser Question: ${question}`,
+            content: `Audit Telemetry:\n${boundedContext}\n\nUser Question: ${question}`,
           },
         ],
       }),
+      signal: AbortSignal.timeout(18000),
     });
 
+    if (!res.ok) {
+      const errText = await res.text();
+      return NextResponse.json({ error: `LLM provider error: ${errText}` }, { status: 502 });
+    }
+
     const data = await res.json();
-    const reply = data.choices?.[0]?.message?.content || "Unable to generate response.";
-    return NextResponse.json({ reply, model });
-  } catch (e: any) {
-    return NextResponse.json({ error: e.message || "Co-pilot error" }, { status: 500 });
+    const reply = data.choices?.[0]?.message?.content || "No response generated.";
+    return NextResponse.json({ reply });
+  } catch (err: any) {
+    return NextResponse.json(
+      { error: err.message || "Co-Pilot request failed." },
+      { status: 500 }
+    );
   }
 }
