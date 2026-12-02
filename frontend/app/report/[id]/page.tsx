@@ -1,10 +1,10 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { Suspense, useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import type { SharedAuditReport } from "../../api/v1/reports/route";
 
-export default function PublicSharedReportPage() {
+function SharedReportContent() {
   const params = useParams<{ id: string }>();
   const [report, setReport] = useState<SharedAuditReport | null>(null);
   const [loading, setLoading] = useState(true);
@@ -40,7 +40,9 @@ export default function PublicSharedReportPage() {
     return (
       <div className="min-h-screen bg-[#080B14] text-slate-200 flex flex-col items-center justify-center gap-3 p-6 text-center">
         <h1 className="text-lg font-bold text-rose-400">Report Not Found</h1>
-        <p className="text-xs text-slate-400">{error || "This link may have expired."}</p>
+        <p className="text-xs text-slate-400">
+          {error || "This link may have expired."}
+        </p>
         <a
           href="/"
           className="px-4 py-2 rounded-xl bg-cyan-500 text-slate-950 font-bold text-xs"
@@ -202,5 +204,19 @@ export default function PublicSharedReportPage() {
         </footer>
       </div>
     </div>
+  );
+}
+
+export default function PublicSharedReportPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="min-h-screen bg-[#080B14] text-slate-200 flex items-center justify-center text-sm">
+          Loading Client Audit Report...
+        </div>
+      }
+    >
+      <SharedReportContent />
+    </Suspense>
   );
 }
