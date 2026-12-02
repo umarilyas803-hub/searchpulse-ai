@@ -9,6 +9,7 @@ import {
 } from "./AuthProjectModal";
 import { OnboardingWizard } from "./OnboardingWizard";
 import { MetricExplainerModal } from "./MetricExplainerModal";
+import { ShareReportModal } from "./ShareReportModal";
 import { ScoreEvidencePanel } from "./ScoreEvidencePanel";
 import { VisibilityMonitorPanel } from "./VisibilityMonitorPanel";
 
@@ -214,6 +215,7 @@ export function AuditWorkspace({
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [rubricOpen, setRubricOpen] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
   const [showOnboarding, setShowOnboarding] = useState(false);
 
   const [url, setUrl] = useState(
@@ -316,6 +318,7 @@ export function AuditWorkspace({
         setNotifOpen(false);
         setAuthModalOpen(false);
         setRubricOpen(false);
+        setShareOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -628,6 +631,11 @@ export function AuditWorkspace({
         open={rubricOpen}
         onClose={() => setRubricOpen(false)}
       />
+      <ShareReportModal
+        open={shareOpen}
+        onClose={() => setShareOpen(false)}
+        auditResult={result}
+      />
 
       {/* Collapsible Sidebar */}
       <aside
@@ -775,6 +783,12 @@ export function AuditWorkspace({
           <div className="flex items-center gap-2 relative">
             {result && (
               <>
+                <button
+                  onClick={() => setShareOpen(true)}
+                  className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-cyan-500/15 text-cyan-400 border border-cyan-500/30 hover:bg-cyan-500/25 transition"
+                >
+                  Share Link
+                </button>
                 <button
                   onClick={() => window.print()}
                   className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-purple-500/15 text-purple-400 border border-purple-500/30 hover:bg-purple-500/25 transition"
