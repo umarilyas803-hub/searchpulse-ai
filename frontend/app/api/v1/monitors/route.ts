@@ -1,9 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
-import fs from "fs";
-import path from "path";
 import crypto from "crypto";
 import { getCurrentSession } from "../../../../lib/auth/session";
 import { assertSafePublicUrl } from "../../../../lib/security/ssrf";
+import { kvGetJson, kvSetJson, getStorageMode } from "../../../../lib/db/kv-adapter";
 
 export interface DriftMonitor {
   id: string;
@@ -21,25 +20,7 @@ export interface DriftMonitor {
   createdAt: string;
 }
 
-const DATA_DIR = path.join(process.cwd(), ".data");
-const MONITORS_FILE = path.join(DATA_DIR, "monitors.json");
-
-function readMonitors(): DriftMonitor[] {
-  try {
-    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-    if (!fs.existsSync(MONITORS_FILE)) return [];
-    return JSON.parse(fs.readFileSync(MONITORS_FILE, "utf8"));
-  } catch {
-    return [];
-  }
-}
-
-function writeMonitors(list: DriftMonitor[]) {
-  try {
-    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(MONITORS_FILE, JSON.stringify(list, null, 2), "utf8");
-  } catch {}
-}
+const MONITORS_KEY = "searchpulse:monitors:v1";
 
 async function dispatchWebhook(webhookUrl: string, payload: Record<string, any>) {
   const safeUrl = await assertSafePublicUrl(webhookUrl);
@@ -58,8 +39,9 @@ async function dispatchWebhook(webhookUrl: string, payload: Record<string, any>)
 export async function GET() {
   const session = await getCurrentSession();
   const orgId = session?.organizationId || "guest_sandbox";
-  const all = readMonitors();
+  const all = await kvGetJson<DriftMonitor[]>(MONITORS_KEY, []);
   return NextResponse.json({
+    storageMode: getStorageMode(),
     monitors: all.filter((m) => m.organizationId === orgId),
   });
 }
@@ -76,7 +58,7 @@ export async function POST(req: NextRequest) {
       const domain = String(body?.domain || "").trim();
       const seoScore = Number(body?.seoScore ?? 0);
       const geoScore = Number(body?.geoScore ?? 0);
-      const all = readMonitors();
+      const all = await kvGetJson<DriftMonitor[]>(MONITORS_KEY, []);
       const matching = all.filter((m) => m.organizationId === orgId && m.domain === domain);
       const triggered: string[] = [];
 
@@ -105,7 +87,7 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      writeMonitors(all);
+      await kvSetJson(MONITORS_KEY, all);
       return NextResponse.json({ evaluated: matching.length, triggeredCount: triggered.length });
     }
 
@@ -129,11 +111,11 @@ export async function POST(req: NextRequest) {
       createdAt: new Date().toISOString(),
     };
 
-    const all = readMonitors();
+    const all = await kvGetJson<DriftMonitor[]>(MONITORS_KEY, []);
     all.unshift(monitor);
-    writeMonitors(all.slice(0, 100));
+    await kvSetJson(MONITORS_KEY, all.slice(0, 200));
 
-    return NextResponse.json({ monitor }, { status: 201 });
+    return NextResponse.json({ monitor, storageMode: getStorageMode() }, { status: 201 });
   } catch (err: any) {
     return NextResponse.json(
       { error: err.message || "Monitor request failed." },
@@ -149,8 +131,8 @@ export async function DELETE(req: NextRequest) {
   if (!id) {
     return NextResponse.json({ error: "Monitor id required." }, { status: 400 });
   }
-  const all = readMonitors();
+  const all = await kvGetJson<DriftMonitor[]>(MONITORS_KEY, []);
   const next = all.filter((m) => !(m.organizationId === orgId && m.id === id));
-  writeMonitors(next);
+  await kvSetJson(MONITORS_KEY, next);
   return NextResponse.json({ deleted: true });
 }
