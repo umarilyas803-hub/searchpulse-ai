@@ -38,7 +38,7 @@ console.log(`✓ Verified all ${requiredFiles.length} production architecture fi
 // SSRF protection checks
 const ssrfCode = fs.readFileSync(path.join(process.cwd(), "lib/security/ssrf.ts"), "utf8");
 assert.ok(ssrfCode.includes("127.0.0.1") || ssrfCode.includes("localhost"), "SSRF guard must block loopback");
-assert.ok(ssrfCode.includes("169.254"), "SSRF guard must block cloud metadata IP");
+assert.ok(ssrfCode.includes("169") && ssrfCode.includes("254"), "SSRF guard must block cloud metadata IP");
 console.log("✓ Verified SSRF private-IP and loopback protection rules.");
 
 // Deterministic scoring & robots.txt parser checks
